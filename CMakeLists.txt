@@ -28,6 +28,9 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 # Standalone TitanZFS core library
 add_library(titanzfs_core INTERFACE)
 target_include_directories(titanzfs_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if (WIN32)
+    target_link_libraries(titanzfs_core INTERFACE advapi32)
+endif()
 
 # Executables
 add_executable(titanzfs_tests tests/test_titanzfs.cpp)

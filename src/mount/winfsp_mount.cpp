@@ -10,13 +10,23 @@
 using namespace titanzfs;
 
 namespace {
-std::atomic<bool> g_Running{true};
-WinFspMountSession g_Session;
+std::atomic<bool> g_StopRequested{false};
+
+BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
+    switch (ctrlType) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            g_StopRequested.store(true, std::memory_order_relaxed);
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
 
 void SigHandler(int) {
-    std::cout << "\n[TitanZFS Mount] Received stop signal. Unmounting filesystem...\n";
-    g_Running = false;
-    g_Session.unmount();
+    g_StopRequested.store(true, std::memory_order_relaxed);
 }
 } // namespace
 
@@ -95,10 +105,12 @@ int main(int argc, char* argv[]) {
         dataset->createFile("Documents", true, 1);
     }
 
+    SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
     std::signal(SIGINT, SigHandler);
     std::signal(SIGTERM, SigHandler);
 
-    if (!g_Session.mount(dataset, mountPointStr)) {
+    WinFspMountSession session;
+    if (!session.mount(dataset, mountPointStr, pool)) {
         std::cerr << "[TitanZFS Error] Failed to mount dataset '" << datasetName << "' to drive '" << mountPointStr << "'\n";
         return 1;
     }
@@ -108,11 +120,12 @@ int main(int argc, char* argv[]) {
     std::cout << "Visible in Windows File Explorer, command line, Steam, and applications.\n";
     std::cout << "Press Ctrl+C to unmount cleanly...\n\n";
 
-    while (g_Running) {
-        Sleep(500);
+    while (!g_StopRequested.load(std::memory_order_relaxed)) {
+        Sleep(250);
     }
 
-    g_Session.unmount();
+    std::cout << "\n[TitanZFS Mount] Stop requested. Unmounting filesystem...\n";
+    session.unmount();
     sys.saveCache();
     std::cout << "[TitanZFS] Drive " << mountPointStr << " unmounted cleanly.\n";
     return 0;

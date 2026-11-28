@@ -459,6 +459,232 @@ int main() {
     std::cout << "PASSED\n";
 #endif
 
+    // ------------------------------------------------------------------------
+    // Test 13: Hardening Regressions - LZ4 Tiny Inputs & Malformed Offsets
+    // ------------------------------------------------------------------------
+    std::cout << "[TEST 13] LZ4 Tiny Inputs (<12B) & Malformed Offsets... ";
+    {
+        for (size_t sz = 0; sz <= 16; ++sz) {
+            std::vector<uint8_t> raw(sz);
+            for (size_t i = 0; i < sz; ++i) raw[i] = static_cast<uint8_t>(0x30 + i);
+            std::vector<uint8_t> comp;
+            titanzfs::CompressionEngine::CompressLZ4(raw, comp);
+            std::vector<uint8_t> decomp(sz, 0xFF);
+            TEST_CHECK(titanzfs::CompressionEngine::DecompressLZ4(comp, decomp));
+            TEST_CHECK(decomp == raw);
+        }
+        // Offset == 0 and offset > written bytes must be cleanly rejected
+        std::vector<uint8_t> badZeroOff = { 0x10, 0x41, 0x00, 0x00 };
+        std::vector<uint8_t> out(16, 0);
+        TEST_CHECK(!titanzfs::CompressionEngine::DecompressLZ4(badZeroOff, out));
+
+        std::vector<uint8_t> badHugeOff = { 0x10, 0x41, 0xFF, 0x00 };
+        TEST_CHECK(!titanzfs::CompressionEngine::DecompressLZ4(badHugeOff, out));
+    }
+    std::cout << "PASSED\n";
+
+    // ------------------------------------------------------------------------
+    // Test 14: Hardening Regressions - Unaligned DiskVdev, Empty Mirror, RAID-Z1 Multi-Stripe
+    // ------------------------------------------------------------------------
+    std::cout << "[TEST 14] Unaligned DiskVdev, Empty Mirror & RAID-Z1 Multi-Stripe... ";
+    {
+        // Unaligned cross-block read/write (offset 3000, size 2000 spans block 0 and block 1)
+        auto dev = std::make_shared<MockBlockDevice>("UnalignDev", 128, 4096);
+        auto vdev = std::make_shared<titanzfs::DiskVdev>(0x777, "u0", dev);
+        std::vector<uint8_t> pattern(2000);
+        for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = static_cast<uint8_t>((i * 13 + 7) & 0xFF);
+        TEST_CHECK(vdev->write(3000, pattern.size(), pattern.data()) == titanzfs::Status::Success);
+        std::vector<uint8_t> readBack(2000, 0);
+        auto cs = titanzfs::Fletcher4::Compute(pattern);
+        TEST_CHECK(vdev->read(3000, readBack.size(), readBack.data(), &cs) == titanzfs::Status::Success);
+        TEST_CHECK(readBack == pattern);
+
+        // Zero blockSize guard & overflow guard
+        auto zeroBsDev = std::make_shared<MockBlockDevice>("ZeroBS", 0, 0);
+        auto zeroVdev = std::make_shared<titanzfs::DiskVdev>(0x778, "z0", zeroBsDev);
+        uint8_t dummy = 0;
+        TEST_CHECK(zeroVdev->read(0, 1, &dummy) == titanzfs::Status::DeviceError);
+        TEST_CHECK(vdev->read(UINT64_MAX - 10, 20, readBack.data()) == titanzfs::Status::InvalidParameter);
+
+        // Empty mirror must be Offline, never Online
+        titanzfs::MirrorVdev emptyMirror(0x888, "empty-mirror");
+        TEST_CHECK(emptyMirror.getState() == titanzfs::VdevState::Offline);
+
+        // RAID-Z1 multi-stripe (> 2 * 4096 bytes) read/write + degraded reconstruction + RMW error check
+        auto d0 = std::make_shared<MockBlockDevice>("RZ0", 256, 4096);
+        auto d1 = std::make_shared<MockBlockDevice>("RZ1", 256, 4096);
+        auto d2 = std::make_shared<MockBlockDevice>("RZ2", 256, 4096);
+        titanzfs::Raidz1Vdev rz(0x900, "raidz1-multi");
+        rz.addChild(std::make_shared<titanzfs::DiskVdev>(0x901, "r0", d0));
+        rz.addChild(std::make_shared<titanzfs::DiskVdev>(0x902, "r1", d1));
+        rz.addChild(std::make_shared<titanzfs::DiskVdev>(0x903, "r2", d2));
+
+        std::vector<uint8_t> multiData(12288); // Spans 3 stripe columns across 2 stripes
+        for (size_t i = 0; i < multiData.size(); ++i) multiData[i] = static_cast<uint8_t>((i * 29 + 3) & 0xFF);
+        auto multiCs = titanzfs::Fletcher4::Compute(multiData);
+        TEST_CHECK(rz.write(1024, multiData.size(), multiData.data()) == titanzfs::Status::Success);
+
+        // Degrade d2 and reconstruct entire multi-stripe span via parity
+        d2->setOnline(false);
+        std::vector<uint8_t> reconMulti(multiData.size(), 0);
+        TEST_CHECK(rz.read(1024, reconMulti.size(), reconMulti.data(), &multiCs) == titanzfs::Status::Success);
+        TEST_CHECK(reconMulti == multiData);
+
+        // RMW write must fail cleanly when a disk required for parity update is offline
+        TEST_CHECK(rz.write(1024, multiData.size(), multiData.data()) == titanzfs::Status::DeviceError);
+    }
+    std::cout << "PASSED\n";
+
+    // ------------------------------------------------------------------------
+    // Test 15: Hardening Regressions - receiveStream Wraparound, Metaslab, Cache & Fletcher-4 Scrub
+    // ------------------------------------------------------------------------
+    std::cout << "[TEST 15] Stream Wraparound, Metaslab Guards, Cache & Fletcher-4 Scrub... ";
+    {
+        // 1. Crafted ZfsStream with payloadSize wraparound and >256 MiB uncompressedSize
+        std::vector<uint8_t> badStream(sizeof(titanzfs::ZfsStreamHeader) + sizeof(titanzfs::ZfsStreamFileRecord), 0);
+        titanzfs::ZfsStreamHeader hdr{};
+        hdr.magic = 0x5A46535354524D31ULL;
+        hdr.fileCount = 1;
+        hdr.streamBirthTxg = 1;
+        titanzfs::ZfsStreamFileRecord rec{};
+        rec.pathLength = 4;
+        rec.payloadSize = UINT64_MAX - 1; // Would wraparound cursor + pathLength + payloadSize!
+        rec.uncompressedSize = 512ULL * 1024 * 1024;
+        std::memcpy(badStream.data() + sizeof(hdr), &rec, sizeof(rec));
+        hdr.streamChecksum = titanzfs::Fletcher4::Compute(
+            std::span<const uint8_t>(badStream.data() + sizeof(hdr), sizeof(rec)));
+        std::memcpy(badStream.data(), &hdr, sizeof(hdr));
+        titanzfs::ZfsDataset recvDs("tank/wraptest");
+        TEST_CHECK(recvDs.receiveStream(badStream) != titanzfs::Status::Success);
+
+        // 2. Metaslab double-free rejection & log overflow & load() bounds
+        auto smDev = std::make_shared<MockBlockDevice>("SmGuardDev", 4096, 4096);
+        auto smVdev = std::make_shared<titanzfs::DiskVdev>(0x555, "smv", smDev);
+        titanzfs::Metaslab ms(0, 1024, 512, 256 * 1024, 64); // 64 bytes = max 4 SpaceMapRecords
+        uint64_t blk = 0;
+        TEST_CHECK(ms.allocate(10, blk));
+        TEST_CHECK(ms.free(blk, 10));
+        TEST_CHECK(!ms.free(blk, 10)); // Double-free MUST fail!
+        TEST_CHECK(ms.sync(*smVdev, 1) == titanzfs::Status::Success); // 2 records used
+        TEST_CHECK(ms.allocate(10, blk));
+        TEST_CHECK(ms.free(blk, 10));
+        TEST_CHECK(ms.allocate(10, blk)); // 3 dirty + 2 persisted = 5 > 4 max records
+        TEST_CHECK(ms.sync(*smVdev, 2) == titanzfs::Status::DiskFull);
+        TEST_CHECK(ms.load(*smVdev, 1000000) == titanzfs::Status::InvalidParameter);
+
+        // 3. Real Fletcher-4 checksum scrubPool() on MirrorVdev (detects & self-heals bit-rot!)
+        auto mDevA = std::make_shared<MockBlockDevice>("ScrubA", 512, 4096);
+        auto mDevB = std::make_shared<MockBlockDevice>("ScrubB", 512, 4096);
+        auto mvA = std::make_shared<titanzfs::DiskVdev>(0xA1, "scrubA", mDevA);
+        auto mvB = std::make_shared<titanzfs::DiskVdev>(0xA2, "scrubB", mDevB);
+        auto mirror = std::make_shared<titanzfs::MirrorVdev>(0xA0, "scrub-mirror");
+        mirror->addChild(mvA);
+        mirror->addChild(mvB);
+        titanzfs::ZfsPool scrubPool("scrubtank", mirror);
+        std::vector<uint8_t> vBlock(4096, 0xCC);
+        TEST_CHECK(scrubPool.writeVerifiedBlock(4096 * 64, vBlock) == titanzfs::Status::Success);
+        mDevA->corruptByte(4096 * 64 + 123, 0xFF);
+        uint64_t scrubbed = 0, repaired = 0;
+        TEST_CHECK(scrubPool.scrubPool(scrubbed, repaired) == titanzfs::Status::Success);
+        TEST_CHECK(scrubbed > 0);
+        TEST_CHECK(repaired >= 1);
+        TEST_CHECK(mvA->getChecksumErrors() >= 1);
+
+        // Single-disk bit-rot detected by scrubPool() with DataChecksumError
+        auto sDev = std::make_shared<MockBlockDevice>("SingleScrub", 256, 4096);
+        auto sVdev = std::make_shared<titanzfs::DiskVdev>(0xB1, "single", sDev);
+        titanzfs::ZfsPool singlePool("singletank", sVdev);
+        TEST_CHECK(singlePool.writeVerifiedBlock(4096 * 40, vBlock) == titanzfs::Status::Success);
+        sDev->corruptByte(4096 * 40 + 7, 0x01);
+        TEST_CHECK(singlePool.scrubPool(scrubbed, repaired) == titanzfs::Status::DataChecksumError);
+
+        // 4. Truncated/oversized zpool.cache rejected safely
+        const std::string badCachePath = "bad_zpool_test.cache";
+        {
+            std::ofstream ofs(badCachePath, std::ios::binary | std::ios::trunc);
+            uint64_t magic = 0x5A504F4F4C434831ULL;
+            uint32_t bogusCount = 999999999u;
+            ofs.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+            ofs.write(reinterpret_cast<const char*>(&bogusCount), sizeof(bogusCount));
+        }
+        TEST_CHECK(!titanzfs::TitanZfsSubsystem::Get().loadCache(badCachePath));
+        std::error_code ec;
+        std::filesystem::remove(badCachePath, ec);
+
+        // 5. IPC oversized payload rejected client-side
+        std::string hugeReq(titanzfs::MAX_IPC_PAYLOAD_SIZE + 16, 'A');
+        std::string ipcResp;
+        TEST_CHECK(titanzfs::IpcClient::send(titanzfs::IpcCmdPing, hugeReq, ipcResp) == -1);
+    }
+    std::cout << "PASSED\n";
+
+#ifdef _WIN32
+    // ------------------------------------------------------------------------
+    // Test 16: Hardening Regressions - WinFsp 2.1 ABI & Callback Semantics
+    // ------------------------------------------------------------------------
+    std::cout << "[TEST 16] WinFsp 2.1 ABI Layout & Callback Semantics... ";
+    {
+        static_assert(offsetof(titanzfs::_FSP_FILE_SYSTEM, UserContext) == 8);
+        static_assert(offsetof(titanzfs::FSP_FSCTL_VOLUME_PARAMS, FileSystemName) == 424);
+        static_assert(sizeof(titanzfs::FSP_FSCTL_VOLUME_PARAMS) == 504);
+        static_assert(offsetof(titanzfs::FSP_FSCTL_DIR_INFO, FileInfo) == 8);
+        static_assert(offsetof(titanzfs::FSP_FSCTL_DIR_INFO, FileNameBuf) == 104);
+        static_assert(sizeof(titanzfs::FSP_FILE_SYSTEM_INTERFACE) == 64 * sizeof(void*));
+
+        auto pDev = std::make_shared<MockBlockDevice>("VolDev", 4096, 4096); // 16 MiB
+        auto pVdev = std::make_shared<titanzfs::DiskVdev>(0xC1, "v0", pDev);
+        auto pool = std::make_shared<titanzfs::ZfsPool>("volpool", pVdev);
+        pool->createDataset("volpool/data");
+        auto ds = pool->getDataset("volpool/data");
+
+        titanzfs::WinFspMountSession sess;
+        sess.setDataset(ds);
+        sess.setPool(pool);
+        titanzfs::FSP_FILE_SYSTEM fakeFs{};
+        fakeFs.UserContext = &sess;
+
+        // CbGetVolumeInfo must report real pool capacity (16 MiB, not hardcoded 128 GiB)
+        titanzfs::FSP_FSCTL_VOLUME_INFO vinfo{};
+        TEST_CHECK(titanzfs::WinFspMountSession::CbGetVolumeInfo(&fakeFs, &vinfo) == STATUS_SUCCESS);
+        TEST_CHECK(vinfo.TotalSize == 4096ULL * 4096ULL);
+
+        // CbGetSecurityByName must return STATUS_OBJECT_NAME_NOT_FOUND for missing file
+        wchar_t missingName[] = L"\\does_not_exist.txt";
+        UINT32 attrs = 0;
+        SIZE_T sdSize = 0;
+        TEST_CHECK(titanzfs::WinFspMountSession::CbGetSecurityByName(&fakeFs, missingName, &attrs, nullptr, &sdSize) == STATUS_OBJECT_NAME_NOT_FOUND);
+
+        // CbCreate must succeed once and return STATUS_OBJECT_NAME_COLLISION on duplicate
+        wchar_t fileName[] = L"\\hello.txt";
+        PVOID fctx = nullptr;
+        titanzfs::FSP_FSCTL_FILE_INFO fi{};
+        TEST_CHECK(titanzfs::WinFspMountSession::CbCreate(&fakeFs, fileName, 0, 0, FILE_ATTRIBUTE_NORMAL, nullptr, 0, &fctx, &fi) == STATUS_SUCCESS);
+        TEST_CHECK(fctx != nullptr);
+        PVOID fctxDup = nullptr;
+        TEST_CHECK(titanzfs::WinFspMountSession::CbCreate(&fakeFs, fileName, 0, 0, FILE_ATTRIBUTE_NORMAL, nullptr, 0, &fctxDup, &fi) == STATUS_OBJECT_NAME_COLLISION);
+
+        // CbWrite WriteToEndOfFile (with Offset == UINT64_MAX) + ConstrainedIo (no extend)
+        char msg1[] = "Hello";
+        ULONG xfer = 0;
+        TEST_CHECK(titanzfs::WinFspMountSession::CbWrite(&fakeFs, fctx, msg1, UINT64_MAX, 5, TRUE, FALSE, &xfer, &fi) == STATUS_SUCCESS);
+        TEST_CHECK(xfer == 5 && fi.FileSize == 5);
+
+        char msg2[] = "World!";
+        TEST_CHECK(titanzfs::WinFspMountSession::CbWrite(&fakeFs, fctx, msg2, 3, 6, FALSE, TRUE, &xfer, &fi) == STATUS_SUCCESS);
+        TEST_CHECK(xfer == 2 && fi.FileSize == 5); // ConstrainedIo clamped at EOF!
+
+        // CbRead EOF must return STATUS_END_OF_FILE
+        char rbuf[16]{};
+        TEST_CHECK(titanzfs::WinFspMountSession::CbRead(&fakeFs, fctx, rbuf, 5, 10, &xfer) == STATUS_END_OF_FILE);
+        TEST_CHECK(xfer == 0);
+        TEST_CHECK(titanzfs::WinFspMountSession::CbRead(&fakeFs, fctx, rbuf, 0, 10, &xfer) == STATUS_SUCCESS);
+        TEST_CHECK(xfer == 5 && std::memcmp(rbuf, "HelWo", 5) == 0);
+
+        titanzfs::WinFspMountSession::CbClose(&fakeFs, fctx);
+    }
+    std::cout << "PASSED\n";
+#endif
+
     std::cout << "\n------------------------------------------------------------------------\n";
     std::cout << "All TitanZFS standalone production unit tests passed successfully!\n";
     std::cout << "------------------------------------------------------------------------\n";

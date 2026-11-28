@@ -6,6 +6,9 @@
 #include <memory>
 #include <cstring>
 #include <iostream>
+#include <mutex>
+#include <limits>
+#include <cstdlib>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -13,6 +16,7 @@
 #endif
 #include <windows.h>
 #include <winioctl.h>
+#include <malloc.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -29,7 +33,7 @@ namespace titanzfs {
 class Win32BlockDevice : public IBlockDevice {
 public:
     Win32BlockDevice(std::string name, std::string targetPath, uint64_t blockSize = 4096, uint64_t fallbackSize = 64 * 1024 * 1024)
-        : name_(std::move(name)), targetPath_(std::move(targetPath)), blockSize_(blockSize) {
+        : name_(std::move(name)), targetPath_(std::move(targetPath)), blockSize_(blockSize ? blockSize : 4096) {
         openDevice(fallbackSize);
     }
 
@@ -37,7 +41,7 @@ public:
         closeDevice();
     }
 
-    // Move-only semantics for safe handle ownership
+    // Non-copyable handle ownership
     Win32BlockDevice(const Win32BlockDevice&) = delete;
     Win32BlockDevice& operator=(const Win32BlockDevice&) = delete;
 
@@ -54,6 +58,7 @@ public:
     }
 
     void setOnline(bool online) noexcept override {
+        std::lock_guard<std::mutex> lock(ioMutex_);
         isOnline_ = online;
     }
 
@@ -66,57 +71,49 @@ public:
     }
 
     // ------------------------------------------------------------------------
-    // Read Blocks (with automatic sector alignment bounce buffer)
+    // Read Blocks (thread-safe synchronous I/O with alignment bounce buffer)
     // ------------------------------------------------------------------------
     Status readBlocks(uint64_t lba, uint64_t count, void* buffer) override {
+        std::lock_guard<std::mutex> lock(ioMutex_);
         if (!isOnline_) return Status::NoSuchDevice;
-        if (lba + count > totalBlocks_) return Status::InvalidParameter;
-
-#ifdef _WIN32
-        if (handle_ == INVALID_HANDLE_VALUE) return Status::NoSuchDevice;
+        if (blockSize_ == 0) return Status::DeviceError;
+        if (count == 0) return Status::Success;
+        if (!buffer) return Status::InvalidParameter;
+        if (lba > totalBlocks_ || count > totalBlocks_ - lba) return Status::InvalidParameter;
+        if (lba > UINT64_MAX / blockSize_ || count > UINT64_MAX / blockSize_) return Status::InvalidParameter;
 
         const uint64_t offset = lba * blockSize_;
         const uint64_t bytesToRead = count * blockSize_;
+        if (offset > static_cast<uint64_t>(INT64_MAX) ||
+            bytesToRead > static_cast<uint64_t>(INT64_MAX) - offset) {
+            return Status::InvalidParameter;
+        }
 
-        LARGE_INTEGER li;
+#ifdef _WIN32
+        if (handle_ == INVALID_HANDLE_VALUE) return Status::NoSuchDevice;
+        if (bytesToRead > static_cast<uint64_t>(MAXDWORD)) return Status::InvalidParameter;
+
+        LARGE_INTEGER li{};
         li.QuadPart = static_cast<LONGLONG>(offset);
+        if (!SetFilePointerEx(handle_, li, nullptr, FILE_BEGIN)) {
+            return Status::DeviceError;
+        }
 
-        // Check if buffer pointer is aligned to 4KB (required for FILE_FLAG_NO_BUFFERING)
         const bool isAligned = (reinterpret_cast<uintptr_t>(buffer) % blockSize_ == 0);
-
-        if (isAligned && !useBufferedFallback_) {
-            OVERLAPPED ov{};
-            ov.Offset = li.LowPart;
-            ov.OffsetHigh = li.HighPart;
-
+        if (isAligned || useBufferedFallback_) {
             DWORD bytesRead = 0;
-            if (!ReadFile(handle_, buffer, static_cast<DWORD>(bytesToRead), &bytesRead, &ov)) {
-                const DWORD err = GetLastError();
-                if (err != ERROR_IO_PENDING) {
-                    return Status::DeviceError;
-                }
-                if (!GetOverlappedResult(handle_, &ov, &bytesRead, TRUE)) {
-                    return Status::DeviceError;
-                }
+            if (!ReadFile(handle_, buffer, static_cast<DWORD>(bytesToRead), &bytesRead, nullptr) ||
+                bytesRead != static_cast<DWORD>(bytesToRead)) {
+                return Status::DeviceError;
             }
-            if (bytesRead != bytesToRead) return Status::DeviceError;
         } else {
-            // Allocate 4KB-aligned bounce buffer
-            void* bounce = _aligned_malloc(bytesToRead, static_cast<size_t>(blockSize_));
+            void* bounce = _aligned_malloc(static_cast<size_t>(bytesToRead), static_cast<size_t>(blockSize_));
             if (!bounce) return Status::DiskFull;
 
-            OVERLAPPED ov{};
-            ov.Offset = li.LowPart;
-            ov.OffsetHigh = li.HighPart;
-
             DWORD bytesRead = 0;
-            BOOL ok = ReadFile(handle_, bounce, static_cast<DWORD>(bytesToRead), &bytesRead, &ov);
-            if (!ok && GetLastError() == ERROR_IO_PENDING) {
-                ok = GetOverlappedResult(handle_, &ov, &bytesRead, TRUE);
-            }
-
-            if (ok && bytesRead == bytesToRead) {
-                std::memcpy(buffer, bounce, bytesToRead);
+            BOOL ok = ReadFile(handle_, bounce, static_cast<DWORD>(bytesToRead), &bytesRead, nullptr);
+            if (ok && bytesRead == static_cast<DWORD>(bytesToRead)) {
+                std::memcpy(buffer, bounce, static_cast<size_t>(bytesToRead));
                 _aligned_free(bounce);
             } else {
                 _aligned_free(bounce);
@@ -126,80 +123,72 @@ public:
         return Status::Success;
 #else
         if (fd_ < 0) return Status::NoSuchDevice;
-        const off_t offset = static_cast<off_t>(lba * blockSize_);
-        const size_t bytesToRead = static_cast<size_t>(count * blockSize_);
-        ssize_t res = pread(fd_, buffer, bytesToRead, offset);
+        if (bytesToRead > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return Status::InvalidParameter;
+        ssize_t res = pread(fd_, buffer, static_cast<size_t>(bytesToRead), static_cast<off_t>(offset));
         return (res == static_cast<ssize_t>(bytesToRead)) ? Status::Success : Status::DeviceError;
 #endif
     }
 
     // ------------------------------------------------------------------------
-    // Write Blocks (with direct-I/O flush)
+    // Write Blocks (thread-safe synchronous I/O with alignment bounce buffer)
     // ------------------------------------------------------------------------
     Status writeBlocks(uint64_t lba, uint64_t count, const void* buffer) override {
+        std::lock_guard<std::mutex> lock(ioMutex_);
         if (!isOnline_) return Status::NoSuchDevice;
-        if (lba + count > totalBlocks_) return Status::InvalidParameter;
-
-#ifdef _WIN32
-        if (handle_ == INVALID_HANDLE_VALUE) return Status::NoSuchDevice;
+        if (blockSize_ == 0) return Status::DeviceError;
+        if (count == 0) return Status::Success;
+        if (!buffer) return Status::InvalidParameter;
+        if (lba > totalBlocks_ || count > totalBlocks_ - lba) return Status::InvalidParameter;
+        if (lba > UINT64_MAX / blockSize_ || count > UINT64_MAX / blockSize_) return Status::InvalidParameter;
 
         const uint64_t offset = lba * blockSize_;
         const uint64_t bytesToWrite = count * blockSize_;
+        if (offset > static_cast<uint64_t>(INT64_MAX) ||
+            bytesToWrite > static_cast<uint64_t>(INT64_MAX) - offset) {
+            return Status::InvalidParameter;
+        }
 
-        LARGE_INTEGER li;
+#ifdef _WIN32
+        if (handle_ == INVALID_HANDLE_VALUE) return Status::NoSuchDevice;
+        if (bytesToWrite > static_cast<uint64_t>(MAXDWORD)) return Status::InvalidParameter;
+
+        LARGE_INTEGER li{};
         li.QuadPart = static_cast<LONGLONG>(offset);
+        if (!SetFilePointerEx(handle_, li, nullptr, FILE_BEGIN)) {
+            return Status::DeviceError;
+        }
 
         const bool isAligned = (reinterpret_cast<uintptr_t>(buffer) % blockSize_ == 0);
-
-        if (isAligned && !useBufferedFallback_) {
-            OVERLAPPED ov{};
-            ov.Offset = li.LowPart;
-            ov.OffsetHigh = li.HighPart;
-
+        if (isAligned || useBufferedFallback_) {
             DWORD bytesWritten = 0;
-            if (!WriteFile(handle_, buffer, static_cast<DWORD>(bytesToWrite), &bytesWritten, &ov)) {
-                const DWORD err = GetLastError();
-                if (err != ERROR_IO_PENDING) {
-                    return Status::DeviceError;
-                }
-                if (!GetOverlappedResult(handle_, &ov, &bytesWritten, TRUE)) {
-                    return Status::DeviceError;
-                }
+            if (!WriteFile(handle_, buffer, static_cast<DWORD>(bytesToWrite), &bytesWritten, nullptr) ||
+                bytesWritten != static_cast<DWORD>(bytesToWrite)) {
+                return Status::DeviceError;
             }
-            if (bytesWritten != bytesToWrite) return Status::DeviceError;
         } else {
-            void* bounce = _aligned_malloc(bytesToWrite, static_cast<size_t>(blockSize_));
+            void* bounce = _aligned_malloc(static_cast<size_t>(bytesToWrite), static_cast<size_t>(blockSize_));
             if (!bounce) return Status::DiskFull;
 
-            std::memcpy(bounce, buffer, bytesToWrite);
-
-            OVERLAPPED ov{};
-            ov.Offset = li.LowPart;
-            ov.OffsetHigh = li.HighPart;
-
+            std::memcpy(bounce, buffer, static_cast<size_t>(bytesToWrite));
             DWORD bytesWritten = 0;
-            BOOL ok = WriteFile(handle_, bounce, static_cast<DWORD>(bytesToWrite), &bytesWritten, &ov);
-            if (!ok && GetLastError() == ERROR_IO_PENDING) {
-                ok = GetOverlappedResult(handle_, &ov, &bytesWritten, TRUE);
-            }
-
+            BOOL ok = WriteFile(handle_, bounce, static_cast<DWORD>(bytesToWrite), &bytesWritten, nullptr);
             _aligned_free(bounce);
-            if (!ok || bytesWritten != bytesToWrite) {
+            if (!ok || bytesWritten != static_cast<DWORD>(bytesToWrite)) {
                 return Status::DeviceError;
             }
         }
         return Status::Success;
 #else
         if (fd_ < 0) return Status::NoSuchDevice;
-        const off_t offset = static_cast<off_t>(lba * blockSize_);
-        const size_t bytesToWrite = static_cast<size_t>(count * blockSize_);
-        ssize_t res = pwrite(fd_, buffer, bytesToWrite, offset);
+        if (bytesToWrite > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return Status::InvalidParameter;
+        ssize_t res = pwrite(fd_, buffer, static_cast<size_t>(bytesToWrite), static_cast<off_t>(offset));
         return (res == static_cast<ssize_t>(bytesToWrite)) ? Status::Success : Status::DeviceError;
 #endif
     }
 
 private:
     void openDevice(uint64_t fallbackSize) {
+        std::lock_guard<std::mutex> lock(ioMutex_);
 #ifdef _WIN32
         std::wstring wpath;
         if (targetPath_.find(R"(\\.\)") == 0 || targetPath_.find(R"(\??\)") == 0) {
@@ -254,9 +243,11 @@ private:
                     if (geo.Geometry.BytesPerSector > 0) {
                         blockSize_ = geo.Geometry.BytesPerSector;
                     }
-                } else {
+                }
+                if (totalBytes == 0) {
                     GET_LENGTH_INFORMATION lengthInfo{};
-                    if (DeviceIoControl(handle_, IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0, &lengthInfo, sizeof(lengthInfo), &bytesReturned, nullptr)) {
+                    if (DeviceIoControl(handle_, IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0, &lengthInfo, sizeof(lengthInfo), &bytesReturned, nullptr) &&
+                        lengthInfo.Length.QuadPart > 0) {
                         totalBytes = static_cast<uint64_t>(lengthInfo.Length.QuadPart);
                     }
                 }
@@ -265,17 +256,23 @@ private:
                 if (GetFileSizeEx(handle_, &fileSize) && fileSize.QuadPart > 0) {
                     totalBytes = static_cast<uint64_t>(fileSize.QuadPart);
                 } else {
-                    // Set initial size for sparse/raw virtual test image
-                    LARGE_INTEGER newSize;
-                    newSize.QuadPart = static_cast<LONGLONG>(fallbackSize);
-                    SetFilePointerEx(handle_, newSize, nullptr, FILE_BEGIN);
-                    SetEndOfFile(handle_);
-                    totalBytes = fallbackSize;
+                    GET_LENGTH_INFORMATION lengthInfo{};
+                    DWORD bytesReturned = 0;
+                    if (DeviceIoControl(handle_, IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0, &lengthInfo, sizeof(lengthInfo), &bytesReturned, nullptr) &&
+                        lengthInfo.Length.QuadPart > 0) {
+                        totalBytes = static_cast<uint64_t>(lengthInfo.Length.QuadPart);
+                    } else if (fallbackSize > 0) {
+                        LARGE_INTEGER newSize{};
+                        newSize.QuadPart = static_cast<LONGLONG>(fallbackSize);
+                        if (SetFilePointerEx(handle_, newSize, nullptr, FILE_BEGIN) && SetEndOfFile(handle_)) {
+                            totalBytes = fallbackSize;
+                        }
+                    }
                 }
             }
 
-            if (totalBytes == 0) totalBytes = fallbackSize;
-            totalBlocks_ = totalBytes / blockSize_;
+            if (totalBytes == 0 && !isPhysicalDrive_) totalBytes = fallbackSize;
+            totalBlocks_ = (blockSize_ > 0) ? (totalBytes / blockSize_) : 0;
         } else {
             isOnline_ = false;
             totalBlocks_ = 0;
@@ -302,6 +299,7 @@ private:
     }
 
     void closeDevice() {
+        std::lock_guard<std::mutex> lock(ioMutex_);
 #ifdef _WIN32
         if (handle_ != INVALID_HANDLE_VALUE) {
             CloseHandle(handle_);
@@ -316,6 +314,7 @@ private:
         isOnline_ = false;
     }
 
+    mutable std::mutex ioMutex_;
     std::string name_;
     std::string targetPath_;
     uint64_t blockSize_{4096};

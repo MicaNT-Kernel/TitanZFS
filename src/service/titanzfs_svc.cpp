@@ -57,7 +57,7 @@ public:
                 if (ds) {
                     std::string driveLetter = std::string(1, nextDrive) + ":";
                     auto mountSession = std::make_shared<WinFspMountSession>();
-                    if (mountSession->mount(ds, driveLetter)) {
+                    if (mountSession->mount(ds, driveLetter, pool)) {
                         std::cout << "[TitanZFS Daemon] Auto-mounted '" << dsName << "' to " << driveLetter << "\n";
                         activeMounts_[dsName] = mountSession;
                         --nextDrive;
@@ -379,7 +379,7 @@ private:
                 }
 
                 auto session = std::make_shared<WinFspMountSession>();
-                if (session->mount(ds, driveLetter)) {
+                if (session->mount(ds, driveLetter, pool)) {
                     activeMounts_[dsName] = session;
                     response = "Mounted '" + dsName + "' to " + driveLetter;
                     return 0;
@@ -578,19 +578,31 @@ int main(int argc, char* argv[]) {
         }
 #endif
         if (action == "run" || action == "--console" || action == "-c" || action == "--debug") {
+            static std::atomic<bool> s_StopRequested{false};
             auto& daemon = titanzfs::TitanZfsDaemon::Get();
             daemon.start();
 
+#ifdef _WIN32
+            SetConsoleCtrlHandler([](DWORD ctrlType) -> BOOL {
+                if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT ||
+                    ctrlType == CTRL_CLOSE_EVENT || ctrlType == CTRL_SHUTDOWN_EVENT) {
+                    s_StopRequested.store(true, std::memory_order_relaxed);
+                    return TRUE;
+                }
+                return FALSE;
+            }, TRUE);
+#endif
             std::signal(SIGINT, [](int) {
-                titanzfs::TitanZfsDaemon::Get().stop();
+                s_StopRequested.store(true, std::memory_order_relaxed);
             });
             std::signal(SIGTERM, [](int) {
-                titanzfs::TitanZfsDaemon::Get().stop();
+                s_StopRequested.store(true, std::memory_order_relaxed);
             });
 
-            while (daemon.isRunning()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            while (daemon.isRunning() && !s_StopRequested.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
             }
+            daemon.stop();
             return 0;
         }
 

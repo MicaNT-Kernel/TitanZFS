@@ -81,9 +81,16 @@ public:
     }
 
     static bool DecompressRLE(std::span<const uint8_t> src, std::span<uint8_t> dst) noexcept {
-        if (src.empty()) return true;
+        if (src.empty()) return dst.empty();
         if (src[0] == 0xFF && src.size() == 9) {
-            std::memset(dst.data(), 0, dst.size());
+            uint64_t encodedLen = 0;
+            for (size_t i = 0; i < 8; ++i) {
+                encodedLen |= static_cast<uint64_t>(src[1 + i]) << (i * 8);
+            }
+            if (encodedLen != dst.size()) return false;
+            if (!dst.empty()) {
+                std::memset(dst.data(), 0, dst.size());
+            }
             return true;
         }
 
@@ -125,12 +132,14 @@ public:
         const uint8_t* ip = in;
         const uint8_t* anchor = ip;
         const uint8_t* const inEnd = in + srcSize;
-        const uint8_t* const mflimit = inEnd - 12; // match finding limit
+        const uint8_t* const mflimit = (srcSize > 12) ? (inEnd - 12) : in;
 
         while (ip < mflimit) {
             uint32_t h = hash4(ip);
             const uint8_t* ref = (hashTable[h] >= 0) ? (in + hashTable[h]) : nullptr;
-            hashTable[h] = static_cast<int32_t>(ip - in);
+            if (ip - in <= INT32_MAX) {
+                hashTable[h] = static_cast<int32_t>(ip - in);
+            }
 
             if (ref && (ip - ref <= 65535) && (ip - ref > 0)) {
                 uint32_t refVal, curVal;
@@ -210,6 +219,8 @@ public:
     // Standard LZ4 Block Decompression
     // ------------------------------------------------------------------------
     static bool DecompressLZ4(std::span<const uint8_t> src, std::span<uint8_t> dst) noexcept {
+        if (src.empty()) return dst.empty();
+
         const uint8_t* ip = src.data();
         const uint8_t* const ipEnd = ip + src.size();
         uint8_t* op = dst.data();
@@ -220,38 +231,49 @@ public:
             size_t litLen = token >> 4;
 
             if (litLen == 15) {
-                while (ip < ipEnd && *ip == 255) {
-                    litLen += 255;
-                    ++ip;
+                while (true) {
+                    if (ip >= ipEnd) return false;
+                    uint8_t s = *ip++;
+                    if (litLen > SIZE_MAX - s) return false;
+                    litLen += s;
+                    if (s != 255) break;
                 }
-                if (ip < ipEnd) litLen += *ip++;
             }
 
-            // Copy literals
-            if (ip + litLen > ipEnd || op + litLen > opEnd) return false;
-            std::memcpy(op, ip, litLen);
-            ip += litLen;
-            op += litLen;
+            // Copy literals (overflow-safe bounds check)
+            if (litLen > static_cast<size_t>(ipEnd - ip) || litLen > static_cast<size_t>(opEnd - op)) {
+                return false;
+            }
+            if (litLen > 0) {
+                std::memcpy(op, ip, litLen);
+                ip += litLen;
+                op += litLen;
+            }
 
             if (ip >= ipEnd) break;
 
             // Read offset
-            if (ip + 2 > ipEnd) return false;
-            uint16_t offset = static_cast<uint16_t>(ip[0] | (ip[1] << 8));
+            if (static_cast<size_t>(ipEnd - ip) < 2) return false;
+            uint16_t offset = static_cast<uint16_t>(ip[0] | (static_cast<uint16_t>(ip[1]) << 8));
             ip += 2;
-            if (offset == 0 || op - offset < dst.data()) return false;
+            if (offset == 0 || static_cast<size_t>(offset) > static_cast<size_t>(op - dst.data())) {
+                return false;
+            }
 
             size_t matchLen = (token & 0x0F);
             if (matchLen == 15) {
-                while (ip < ipEnd && *ip == 255) {
-                    matchLen += 255;
-                    ++ip;
+                while (true) {
+                    if (ip >= ipEnd) return false;
+                    uint8_t s = *ip++;
+                    if (matchLen > SIZE_MAX - s) return false;
+                    matchLen += s;
+                    if (s != 255) break;
                 }
-                if (ip < ipEnd) matchLen += *ip++;
             }
+            if (matchLen > SIZE_MAX - 4) return false;
             matchLen += 4; // Minmatch is 4
 
-            if (op + matchLen > opEnd) return false;
+            if (matchLen > static_cast<size_t>(opEnd - op)) return false;
 
             // Copy match (supporting overlap)
             const uint8_t* match = op - offset;

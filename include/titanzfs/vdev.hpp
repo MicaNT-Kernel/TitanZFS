@@ -57,23 +57,39 @@ public:
     [[nodiscard]] uint64_t getChecksumErrors() const noexcept override { return checksumErrors_; }
 
     Status read(uint64_t offset, size_t size, void* buffer, const Checksum256* verifyChecksum = nullptr) override {
+        if (size == 0) return Status::Success;
+        if (!buffer) return Status::InvalidParameter;
         if (!dev_ || !dev_->isOnline() || state_ == VdevState::Faulted) {
             ++readErrors_;
             return Status::NoSuchDevice;
         }
 
         const uint64_t bs = dev_->getBlockSize();
-        const uint64_t lba = offset / bs;
-        const uint64_t blocks = (size + bs - 1) / bs;
+        if (bs == 0) {
+            ++readErrors_;
+            return Status::DeviceError;
+        }
+        if (offset > UINT64_MAX - size) {
+            return Status::InvalidParameter;
+        }
 
-        std::vector<uint8_t> temp(blocks * bs);
+        const uint64_t lba = offset / bs;
+        const uint64_t byteOffset = offset % bs;
+        if (size > UINT64_MAX - byteOffset || byteOffset + size > UINT64_MAX - (bs - 1)) {
+            return Status::InvalidParameter;
+        }
+        const uint64_t blocks = (byteOffset + size + bs - 1) / bs;
+        if (blocks > SIZE_MAX / bs) {
+            return Status::InvalidParameter;
+        }
+
+        std::vector<uint8_t> temp(static_cast<size_t>(blocks * bs));
         Status st = dev_->readBlocks(lba, blocks, temp.data());
         if (st != Status::Success) {
             ++readErrors_;
             return st;
         }
 
-        const uint64_t byteOffset = offset % bs;
         std::memcpy(buffer, temp.data() + byteOffset, size);
 
         if (verifyChecksum && !verifyChecksum->isZero()) {
@@ -88,29 +104,45 @@ public:
     }
 
     Status write(uint64_t offset, size_t size, const void* buffer) override {
+        if (size == 0) return Status::Success;
+        if (!buffer) return Status::InvalidParameter;
         if (!dev_ || !dev_->isOnline() || state_ == VdevState::Faulted) {
             ++writeErrors_;
             return Status::NoSuchDevice;
         }
 
         const uint64_t bs = dev_->getBlockSize();
-        const uint64_t lba = offset / bs;
-        const uint64_t blocks = (size + bs - 1) / bs;
+        if (bs == 0) {
+            ++writeErrors_;
+            return Status::DeviceError;
+        }
+        if (offset > UINT64_MAX - size) {
+            return Status::InvalidParameter;
+        }
 
-        if (offset % bs == 0 && size == blocks * bs) {
+        const uint64_t lba = offset / bs;
+        const uint64_t byteOffset = offset % bs;
+        if (size > UINT64_MAX - byteOffset || byteOffset + size > UINT64_MAX - (bs - 1)) {
+            return Status::InvalidParameter;
+        }
+        const uint64_t blocks = (byteOffset + size + bs - 1) / bs;
+        if (blocks > SIZE_MAX / bs) {
+            return Status::InvalidParameter;
+        }
+
+        if (byteOffset == 0 && size == blocks * bs) {
             Status st = dev_->writeBlocks(lba, blocks, buffer);
             if (st != Status::Success) ++writeErrors_;
             return st;
         }
 
-        std::vector<uint8_t> temp(blocks * bs);
+        std::vector<uint8_t> temp(static_cast<size_t>(blocks * bs));
         Status st = dev_->readBlocks(lba, blocks, temp.data());
         if (st != Status::Success) {
             ++readErrors_;
             return st;
         }
 
-        const uint64_t byteOffset = offset % bs;
         std::memcpy(temp.data() + byteOffset, buffer, size);
         st = dev_->writeBlocks(lba, blocks, temp.data());
         if (st != Status::Success) ++writeErrors_;
@@ -148,6 +180,7 @@ public:
     [[nodiscard]] const std::string& getName() const noexcept override { return name_; }
 
     [[nodiscard]] VdevState getState() const noexcept override {
+        if (children_.empty()) return VdevState::Offline;
         size_t healthy = 0;
         for (const auto& c : children_) {
             if (c->getState() == VdevState::Online) ++healthy;
@@ -303,91 +336,137 @@ public:
     }
 
     Status read(uint64_t offset, size_t size, void* buffer, const Checksum256* verifyChecksum = nullptr) override {
+        if (size == 0) return Status::Success;
+        if (!buffer) return Status::InvalidParameter;
         if (children_.size() < 3) return Status::NoSuchDevice;
+        if (offset > UINT64_MAX - size) return Status::InvalidParameter;
 
         const size_t numDisks = children_.size();
         const size_t numDataDisks = numDisks - 1;
         const uint64_t stripeColSize = 4096;
-        const uint64_t stripeIndex = offset / (stripeColSize * numDataDisks);
-        const uint64_t offsetWithinStripe = offset % (stripeColSize * numDataDisks);
-        const size_t dataCol = offsetWithinStripe / stripeColSize;
-        const uint64_t colByteOffset = offsetWithinStripe % stripeColSize;
+        const uint64_t stripePayloadSize = stripeColSize * numDataDisks;
 
-        const size_t parityDisk = stripeIndex % numDisks;
-        const size_t targetDisk = (parityDisk + 1 + dataCol) % numDisks;
-        const uint64_t diskOffset = stripeIndex * stripeColSize + colByteOffset;
+        std::vector<uint8_t> assembled(size, 0);
+        size_t done = 0;
 
-        auto& targetVdev = children_[targetDisk];
-        if (targetVdev->getState() == VdevState::Online) {
-            Status st = targetVdev->read(diskOffset, size, buffer, verifyChecksum);
-            if (st == Status::Success) return Status::Success;
-        }
+        while (done < size) {
+            const uint64_t curOffset = offset + done;
+            const uint64_t stripeIndex = curOffset / stripePayloadSize;
+            const uint64_t offsetWithinStripe = curOffset % stripePayloadSize;
+            const size_t dataCol = static_cast<size_t>(offsetWithinStripe / stripeColSize);
+            const uint64_t colByteOffset = offsetWithinStripe % stripeColSize;
+            const size_t chunk = std::min<size_t>(size - done, static_cast<size_t>(stripeColSize - colByteOffset));
 
-        // Degraded Mode: Reconstruct missing disk via XOR parity
-        std::vector<uint8_t> reconBuf(size, 0);
-        for (size_t d = 0; d < numDisks; ++d) {
-            if (d == targetDisk) continue;
-            auto& other = children_[d];
-            if (other->getState() != VdevState::Online) {
-                return Status::DeviceError; // Double failure - cannot reconstruct single parity
+            const size_t parityDisk = static_cast<size_t>(stripeIndex % numDisks);
+            const size_t targetDisk = (parityDisk + 1 + dataCol) % numDisks;
+            const uint64_t diskOffset = stripeIndex * stripeColSize + colByteOffset;
+
+            const bool singleChunk = (done == 0 && chunk == size);
+            const Checksum256* chunkCs = singleChunk ? verifyChecksum : nullptr;
+
+            auto& targetVdev = children_[targetDisk];
+            bool chunkOk = false;
+            if (targetVdev->getState() == VdevState::Online) {
+                if (targetVdev->read(diskOffset, chunk, assembled.data() + done, chunkCs) == Status::Success) {
+                    chunkOk = true;
+                }
             }
 
-            std::vector<uint8_t> blockBuf(size);
-            Status st = other->read(diskOffset, size, blockBuf.data(), nullptr);
-            if (st != Status::Success) return Status::DeviceError;
+            if (!chunkOk) {
+                // Degraded Mode: Reconstruct missing disk chunk via XOR parity
+                std::vector<uint8_t> reconBuf(chunk, 0);
+                std::vector<uint8_t> blockBuf(chunk, 0);
+                for (size_t d = 0; d < numDisks; ++d) {
+                    if (d == targetDisk) continue;
+                    auto& other = children_[d];
+                    if (other->getState() != VdevState::Online) {
+                        return Status::DeviceError; // Double failure - cannot reconstruct single parity
+                    }
 
-            for (size_t b = 0; b < size; ++b) {
-                reconBuf[b] ^= blockBuf[b];
+                    Status st = other->read(diskOffset, chunk, blockBuf.data(), nullptr);
+                    if (st != Status::Success) return Status::DeviceError;
+
+                    for (size_t b = 0; b < chunk; ++b) {
+                        reconBuf[b] ^= blockBuf[b];
+                    }
+                }
+                std::memcpy(assembled.data() + done, reconBuf.data(), chunk);
             }
+
+            done += chunk;
         }
 
         if (verifyChecksum && !verifyChecksum->isZero()) {
-            std::span<const uint8_t> span(reconBuf.data(), size);
+            std::span<const uint8_t> span(assembled.data(), size);
             if (!Fletcher4::Verify(span, *verifyChecksum)) {
                 return Status::DataChecksumError;
             }
         }
 
-        std::memcpy(buffer, reconBuf.data(), size);
+        std::memcpy(buffer, assembled.data(), size);
         return Status::Success;
     }
 
     Status write(uint64_t offset, size_t size, const void* buffer) override {
+        if (size == 0) return Status::Success;
+        if (!buffer) return Status::InvalidParameter;
         if (children_.size() < 3) return Status::NoSuchDevice;
+        if (offset > UINT64_MAX - size) return Status::InvalidParameter;
 
         const size_t numDisks = children_.size();
         const size_t numDataDisks = numDisks - 1;
         const uint64_t stripeColSize = 4096;
-        const uint64_t stripeIndex = offset / (stripeColSize * numDataDisks);
-        const uint64_t offsetWithinStripe = offset % (stripeColSize * numDataDisks);
-        const size_t dataCol = offsetWithinStripe / stripeColSize;
-        const uint64_t colByteOffset = offsetWithinStripe % stripeColSize;
+        const uint64_t stripePayloadSize = stripeColSize * numDataDisks;
 
-        const size_t parityDisk = stripeIndex % numDisks;
-        const size_t targetDisk = (parityDisk + 1 + dataCol) % numDisks;
-        const uint64_t diskOffset = stripeIndex * stripeColSize + colByteOffset;
+        const auto* srcBytes = reinterpret_cast<const uint8_t*>(buffer);
+        size_t done = 0;
 
-        // Read old data block
-        std::vector<uint8_t> oldData(size, 0);
-        children_[targetDisk]->read(diskOffset, size, oldData.data(), nullptr);
+        while (done < size) {
+            const uint64_t curOffset = offset + done;
+            const uint64_t stripeIndex = curOffset / stripePayloadSize;
+            const uint64_t offsetWithinStripe = curOffset % stripePayloadSize;
+            const size_t dataCol = static_cast<size_t>(offsetWithinStripe / stripeColSize);
+            const uint64_t colByteOffset = offsetWithinStripe % stripeColSize;
+            const size_t chunk = std::min<size_t>(size - done, static_cast<size_t>(stripeColSize - colByteOffset));
 
-        // Read old parity block
-        std::vector<uint8_t> oldParity(size, 0);
-        children_[parityDisk]->read(diskOffset, size, oldParity.data(), nullptr);
+            const size_t parityDisk = static_cast<size_t>(stripeIndex % numDisks);
+            const size_t targetDisk = (parityDisk + 1 + dataCol) % numDisks;
+            const uint64_t diskOffset = stripeIndex * stripeColSize + colByteOffset;
 
-        // New Parity = Old Parity ^ Old Data ^ New Data
-        std::vector<uint8_t> newParity(size);
-        const auto* newBytes = reinterpret_cast<const uint8_t*>(buffer);
-        for (size_t i = 0; i < size; ++i) {
-            newParity[i] = oldParity[i] ^ oldData[i] ^ newBytes[i];
+            // Read old data and parity blocks; fail immediately on RMW read errors
+            std::vector<uint8_t> oldData(chunk, 0);
+            Status stOldData = children_[targetDisk]->read(diskOffset, chunk, oldData.data(), nullptr);
+            if (stOldData != Status::Success) {
+                return Status::DeviceError;
+            }
+
+            std::vector<uint8_t> oldParity(chunk, 0);
+            Status stOldParity = children_[parityDisk]->read(diskOffset, chunk, oldParity.data(), nullptr);
+            if (stOldParity != Status::Success) {
+                return Status::DeviceError;
+            }
+
+            // New Parity = Old Parity ^ Old Data ^ New Data
+            std::vector<uint8_t> newParity(chunk);
+            const uint8_t* newBytes = srcBytes + done;
+            for (size_t i = 0; i < chunk; ++i) {
+                newParity[i] = oldParity[i] ^ oldData[i] ^ newBytes[i];
+            }
+
+            Status stData = children_[targetDisk]->write(diskOffset, chunk, newBytes);
+            if (stData != Status::Success) {
+                return Status::DeviceError;
+            }
+
+            Status stParity = children_[parityDisk]->write(diskOffset, chunk, newParity.data());
+            if (stParity != Status::Success) {
+                return Status::DeviceError;
+            }
+
+            done += chunk;
         }
 
-        // Write new data block
-        Status stData = children_[targetDisk]->write(diskOffset, size, buffer);
-        // Write new parity block
-        Status stParity = children_[parityDisk]->write(diskOffset, size, newParity.data());
-
-        return (stData == Status::Success && stParity == Status::Success) ? Status::Success : Status::DeviceError;
+        return Status::Success;
     }
 
 private:

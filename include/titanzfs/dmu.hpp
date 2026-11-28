@@ -8,8 +8,12 @@
 #include <string>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 
 namespace titanzfs {
+
+inline constexpr uint64_t MAX_ZFS_STREAM_FILE_SIZE  = 256ULL * 1024 * 1024; // 256 MiB per file cap
+inline constexpr uint64_t MAX_ZFS_STREAM_FILE_COUNT = 1000000ULL;
 
 struct ZfsFile {
     std::string name;
@@ -45,9 +49,12 @@ class ZfsDataset {
 public:
     explicit ZfsDataset(std::string name) : name_(std::move(name)) {}
 
+    [[nodiscard]] std::recursive_mutex& getMutex() const noexcept { return mutex_; }
+
     [[nodiscard]] const std::string& getName() const noexcept { return name_; }
 
     Status createFile(const std::string& path, bool isDir, uint64_t currentTxg) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         if (files_.contains(path)) return Status::ObjectNameCollision;
         files_[path] = ZfsFile{
             .name = path,
@@ -60,6 +67,8 @@ public:
     }
 
     Status writeFile(const std::string& path, const void* buffer, size_t size, uint64_t currentTxg) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (size > 0 && !buffer) return Status::InvalidParameter;
         auto it = files_.find(path);
         if (it == files_.end()) {
             files_[path] = ZfsFile{
@@ -74,13 +83,18 @@ public:
 
         if (it->second.isDirectory) return Status::AccessDenied;
 
-        const auto* bytes = reinterpret_cast<const uint8_t*>(buffer);
-        it->second.data.assign(bytes, bytes + size);
+        if (size == 0) {
+            it->second.data.clear();
+        } else {
+            const auto* bytes = reinterpret_cast<const uint8_t*>(buffer);
+            it->second.data.assign(bytes, bytes + size);
+        }
         it->second.modificationTxg = currentTxg;
         return Status::Success;
     }
 
     Status readFile(const std::string& path, void* buffer, size_t bufSize, size_t& bytesRead) const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         auto it = files_.find(path);
         if (it == files_.end()) return Status::ObjectNameNotFound;
         if (it->second.isDirectory) return Status::AccessDenied;
@@ -93,10 +107,12 @@ public:
     }
 
     [[nodiscard]] bool fileExists(const std::string& path) const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         return files_.contains(path);
     }
 
     Status removeFile(const std::string& path) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         auto it = files_.find(path);
         if (it == files_.end()) return Status::ObjectNameNotFound;
         files_.erase(it);
@@ -105,6 +121,7 @@ public:
 
     // O(1) Instantaneous CoW Snapshot
     Status createSnapshot(const std::string& snapName, uint64_t currentTxg) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         if (snapshots_.contains(snapName)) return Status::ObjectNameCollision;
         snapshots_[snapName] = files_;
         snapshotTxgs_[snapName] = currentTxg;
@@ -113,6 +130,7 @@ public:
 
     // Atomic Snapshot Rollback
     Status rollbackSnapshot(const std::string& snapName) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         auto it = snapshots_.find(snapName);
         if (it == snapshots_.end()) return Status::ObjectNameNotFound;
         files_ = it->second;
@@ -120,6 +138,7 @@ public:
     }
 
     Status destroySnapshot(const std::string& snapName) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         auto it = snapshots_.find(snapName);
         if (it == snapshots_.end()) return Status::ObjectNameNotFound;
         snapshots_.erase(it);
@@ -135,11 +154,22 @@ public:
         return files_;
     }
 
-    [[nodiscard]] const std::string& getMountPoint() const noexcept {
+    [[nodiscard]] uint64_t getUsedBytes() const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        uint64_t total = 0;
+        for (const auto& [_, f] : files_) {
+            total += f.data.size();
+        }
+        return total;
+    }
+
+    [[nodiscard]] std::string getMountPoint() const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         return mountPoint_;
     }
 
     void setMountPoint(std::string mp) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         mountPoint_ = std::move(mp);
     }
 
@@ -147,6 +177,7 @@ public:
     // ZFS Send: Serialize Snapshot to Compressed, Checksummed Binary Stream
     // ------------------------------------------------------------------------
     Status sendSnapshot(const std::string& snapName, std::vector<uint8_t>& outStream) const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         const std::map<std::string, ZfsFile>* pFiles = nullptr;
         uint64_t birthTxg = 1;
 
@@ -165,8 +196,7 @@ public:
 
         ZfsStreamHeader hdr{};
         hdr.fileCount = snapFiles.size();
-        auto txgIt = snapshotTxgs_.find(snapName);
-        hdr.streamBirthTxg = (txgIt != snapshotTxgs_.end()) ? txgIt->second : 1;
+        hdr.streamBirthTxg = birthTxg;
 
         // Reserve space for header at start of stream
         const size_t hdrOffset = 0;
@@ -203,7 +233,9 @@ public:
             // Append path string
             const size_t pathOff = outStream.size();
             outStream.resize(pathOff + path.size());
-            std::memcpy(outStream.data() + pathOff, path.data(), path.size());
+            if (!path.empty()) {
+                std::memcpy(outStream.data() + pathOff, path.data(), path.size());
+            }
 
             // Append payload bytes
             if (!payload.empty()) {
@@ -225,12 +257,14 @@ public:
     // ZFS Recv: Ingest & Deserialize Stream with Bit-Flip Verification
     // ------------------------------------------------------------------------
     Status receiveStream(std::span<const uint8_t> inStream) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         if (inStream.size() < sizeof(ZfsStreamHeader)) return Status::BufferTooSmall;
 
         ZfsStreamHeader hdr{};
         std::memcpy(&hdr, inStream.data(), sizeof(ZfsStreamHeader));
 
         if (hdr.magic != 0x5A46535354524D31ULL) return Status::InvalidParameter;
+        if (hdr.fileCount > MAX_ZFS_STREAM_FILE_COUNT) return Status::InvalidParameter;
 
         // Verify end-to-end stream checksum
         std::span<const uint8_t> bodySpan(inStream.data() + sizeof(ZfsStreamHeader), inStream.size() - sizeof(ZfsStreamHeader));
@@ -238,9 +272,10 @@ public:
             return Status::DataChecksumError;
         }
 
+        std::map<std::string, ZfsFile> parsedFiles;
         size_t cursor = sizeof(ZfsStreamHeader);
         for (uint64_t i = 0; i < hdr.fileCount; ++i) {
-            if (cursor + sizeof(ZfsStreamFileRecord) > inStream.size()) {
+            if (inStream.size() - cursor < sizeof(ZfsStreamFileRecord)) {
                 return Status::BufferTooSmall;
             }
 
@@ -248,8 +283,19 @@ public:
             std::memcpy(&rec, inStream.data() + cursor, sizeof(rec));
             cursor += sizeof(rec);
 
-            if (cursor + rec.pathLength + rec.payloadSize > inStream.size()) {
+            // Overflow-safe bounds checks using subtraction
+            if (rec.pathLength > inStream.size() - cursor) {
                 return Status::BufferTooSmall;
+            }
+            const size_t remainingAfterPath = (inStream.size() - cursor) - rec.pathLength;
+            if (rec.payloadSize > remainingAfterPath) {
+                return Status::BufferTooSmall;
+            }
+            if (rec.uncompressedSize > MAX_ZFS_STREAM_FILE_SIZE) {
+                return Status::InvalidParameter;
+            }
+            if (rec.payloadSize == 0 && rec.uncompressedSize > 0) {
+                return Status::InvalidParameter;
             }
 
             std::string path(reinterpret_cast<const char*>(inStream.data() + cursor), rec.pathLength);
@@ -257,19 +303,19 @@ public:
 
             std::vector<uint8_t> fileData;
             if (rec.payloadSize > 0) {
-                std::span<const uint8_t> payloadSpan(inStream.data() + cursor, rec.payloadSize);
+                std::span<const uint8_t> payloadSpan(inStream.data() + cursor, static_cast<size_t>(rec.payloadSize));
                 if (!Fletcher4::Verify(payloadSpan, rec.payloadChecksum)) {
                     return Status::DataChecksumError;
                 }
 
-                fileData.resize(rec.uncompressedSize);
+                fileData.resize(static_cast<size_t>(rec.uncompressedSize));
                 Status decompSt = CompressionEngine::DecompressBlock(payloadSpan, fileData, rec.compType);
                 if (decompSt != Status::Success) return decompSt;
 
-                cursor += rec.payloadSize;
+                cursor += static_cast<size_t>(rec.payloadSize);
             }
 
-            files_[path] = ZfsFile{
+            parsedFiles[path] = ZfsFile{
                 .name = path,
                 .data = std::move(fileData),
                 .isDirectory = (rec.isDirectory != 0),
@@ -278,10 +324,15 @@ public:
             };
         }
 
+        for (auto& [p, f] : parsedFiles) {
+            files_[p] = std::move(f);
+        }
+
         return Status::Success;
     }
 
     Status receiveSnapshotStream(const std::string& snapName, uint64_t snapTxg, std::span<const uint8_t> inStream) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         if (inStream.empty()) {
             snapshots_[snapName] = {};
             snapshotTxgs_[snapName] = snapTxg;
@@ -296,6 +347,7 @@ public:
     }
 
 private:
+    mutable std::recursive_mutex mutex_;
     std::string name_;
     std::string mountPoint_{};
     std::map<std::string, ZfsFile> files_;

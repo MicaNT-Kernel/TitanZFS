@@ -13,6 +13,7 @@
 #include <vector>
 #include <map>
 #include <memory>
+#include <mutex>
 
 namespace titanzfs {
 
@@ -22,6 +23,13 @@ namespace titanzfs {
 
 class TitanZfsSubsystem {
 public:
+    static constexpr uint32_t MAX_CACHE_POOLS            = 128;
+    static constexpr uint32_t MAX_CACHE_NAME_LEN         = 4096;
+    static constexpr uint32_t MAX_CACHE_DEVS_PER_POOL    = 256;
+    static constexpr uint32_t MAX_CACHE_DATASETS_PER_POOL = 1024;
+    static constexpr uint32_t MAX_CACHE_SNAPS_PER_DS     = 1024;
+    static constexpr uint64_t MAX_CACHE_STREAM_BYTES     = 256ULL * 1024 * 1024;
+
     static TitanZfsSubsystem& Get() noexcept {
         static TitanZfsSubsystem instance;
         return instance;
@@ -36,6 +44,7 @@ public:
     }
 
     Status registerPool(std::shared_ptr<ZfsPool> pool) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         if (!pool) return Status::InvalidParameter;
         if (pools_.contains(pool->getName())) return Status::ObjectNameCollision;
         pools_[pool->getName()] = std::move(pool);
@@ -43,6 +52,7 @@ public:
     }
 
     [[nodiscard]] std::shared_ptr<ZfsPool> getPool(const std::string& name) const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         auto it = pools_.find(name);
         return (it != pools_.end()) ? it->second : nullptr;
     }
@@ -52,6 +62,7 @@ public:
     }
 
     Status destroyPool(const std::string& name) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         auto it = pools_.find(name);
         if (it == pools_.end()) return Status::ObjectNameNotFound;
         pools_.erase(it);
@@ -64,6 +75,7 @@ public:
     }
 
     bool saveCache(const std::string& cachePath = "") {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         const std::string path = cachePath.empty() ? getDefaultCachePath() : cachePath;
         std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) return false;
@@ -75,6 +87,8 @@ public:
         ofs.write(reinterpret_cast<const char*>(&poolCount), sizeof(poolCount));
 
         for (const auto& [pname, pool] : pools_) {
+            std::lock_guard<std::recursive_mutex> poolLock(pool->getMutex());
+
             uint32_t nameLen = static_cast<uint32_t>(pname.size());
             ofs.write(reinterpret_cast<const char*>(&nameLen), sizeof(nameLen));
             ofs.write(pname.data(), nameLen);
@@ -84,7 +98,7 @@ public:
             ofs.write(reinterpret_cast<const char*>(&vtypeLen), sizeof(vtypeLen));
             ofs.write(vtype.data(), vtypeLen);
 
-            const auto& devPaths = pool->getDevicePaths();
+            const auto devPaths = pool->getDevicePaths();
             uint32_t devCount = static_cast<uint32_t>(devPaths.size());
             ofs.write(reinterpret_cast<const char*>(&devCount), sizeof(devCount));
             for (const auto& p : devPaths) {
@@ -101,6 +115,8 @@ public:
             ofs.write(reinterpret_cast<const char*>(&dsCount), sizeof(dsCount));
 
             for (const auto& [dsName, ds] : datasets) {
+                std::lock_guard<std::recursive_mutex> dsLock(ds->getMutex());
+
                 uint32_t dsNameLen = static_cast<uint32_t>(dsName.size());
                 ofs.write(reinterpret_cast<const char*>(&dsNameLen), sizeof(dsNameLen));
                 ofs.write(dsName.data(), dsNameLen);
@@ -110,7 +126,7 @@ public:
                 uint64_t actSize = activeStream.size();
                 ofs.write(reinterpret_cast<const char*>(&actSize), sizeof(actSize));
                 if (actSize > 0) {
-                    ofs.write(reinterpret_cast<const char*>(activeStream.data()), actSize);
+                    ofs.write(reinterpret_cast<const char*>(activeStream.data()), static_cast<std::streamsize>(actSize));
                 }
 
                 const auto& snaps = ds->getSnapshots();
@@ -127,47 +143,65 @@ public:
                     uint64_t sSize = snapStream.size();
                     ofs.write(reinterpret_cast<const char*>(&sSize), sizeof(sSize));
                     if (sSize > 0) {
-                        ofs.write(reinterpret_cast<const char*>(snapStream.data()), sSize);
+                        ofs.write(reinterpret_cast<const char*>(snapStream.data()), static_cast<std::streamsize>(sSize));
                     }
                 }
             }
         }
-        return true;
+        return ofs.good();
     }
 
     bool loadCache(const std::string& cachePath = "") {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         const std::string path = cachePath.empty() ? getDefaultCachePath() : cachePath;
         std::ifstream ifs(path, std::ios::binary);
         if (!ifs.is_open()) return false;
 
+        auto readExact = [&](void* dst, size_t len) -> bool {
+            if (len == 0) return true;
+            ifs.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(len));
+            return ifs.good() && static_cast<size_t>(ifs.gcount()) == len;
+        };
+
+        auto readBoundedString = [&](std::string& out, uint32_t maxLen) -> bool {
+            uint32_t len = 0;
+            if (!readExact(&len, sizeof(len)) || len > maxLen) return false;
+            out.assign(len, '\0');
+            return readExact(out.data(), len);
+        };
+
         uint64_t magic = 0;
-        ifs.read(reinterpret_cast<char*>(&magic), sizeof(magic));
-        if (magic != 0x5A504F4F4C434831ULL) return false;
+        if (!readExact(&magic, sizeof(magic)) || magic != 0x5A504F4F4C434831ULL) {
+            return false;
+        }
 
         uint32_t poolCount = 0;
-        ifs.read(reinterpret_cast<char*>(&poolCount), sizeof(poolCount));
+        if (!readExact(&poolCount, sizeof(poolCount)) || poolCount > MAX_CACHE_POOLS) {
+            return false;
+        }
+
+        std::map<std::string, std::shared_ptr<ZfsPool>> loadedPools;
 
         for (uint32_t p = 0; p < poolCount; ++p) {
-            uint32_t nameLen = 0;
-            ifs.read(reinterpret_cast<char*>(&nameLen), sizeof(nameLen));
-            std::string pname(nameLen, '\0');
-            ifs.read(pname.data(), nameLen);
+            std::string pname;
+            if (!readBoundedString(pname, MAX_CACHE_NAME_LEN) || pname.empty()) return false;
 
-            uint32_t vtypeLen = 0;
-            ifs.read(reinterpret_cast<char*>(&vtypeLen), sizeof(vtypeLen));
-            std::string vtype(vtypeLen, '\0');
-            ifs.read(vtype.data(), vtypeLen);
+            std::string vtype;
+            if (!readBoundedString(vtype, MAX_CACHE_NAME_LEN)) return false;
 
             uint32_t devCount = 0;
-            ifs.read(reinterpret_cast<char*>(&devCount), sizeof(devCount));
+            if (!readExact(&devCount, sizeof(devCount)) || devCount > MAX_CACHE_DEVS_PER_POOL) {
+                return false;
+            }
+
             std::vector<std::string> devPaths;
+            devPaths.reserve(devCount);
             std::vector<std::shared_ptr<IVdev>> childVdevs;
+            childVdevs.reserve(devCount);
 
             for (uint32_t d = 0; d < devCount; ++d) {
-                uint32_t pLen = 0;
-                ifs.read(reinterpret_cast<char*>(&pLen), sizeof(pLen));
-                std::string dpath(pLen, '\0');
-                ifs.read(dpath.data(), pLen);
+                std::string dpath;
+                if (!readBoundedString(dpath, MAX_CACHE_NAME_LEN)) return false;
                 devPaths.push_back(dpath);
 
                 auto blkDev = CreateWin32BlockDevice(dpath, dpath, 4096, 64 * 1024 * 1024);
@@ -192,41 +226,45 @@ public:
             pool->setDevicePaths(devPaths);
 
             uint64_t curTxg = 0;
-            ifs.read(reinterpret_cast<char*>(&curTxg), sizeof(curTxg));
+            if (!readExact(&curTxg, sizeof(curTxg))) return false;
 
             uint32_t dsCount = 0;
-            ifs.read(reinterpret_cast<char*>(&dsCount), sizeof(dsCount));
+            if (!readExact(&dsCount, sizeof(dsCount)) || dsCount > MAX_CACHE_DATASETS_PER_POOL) {
+                return false;
+            }
 
             for (uint32_t dsIdx = 0; dsIdx < dsCount; ++dsIdx) {
-                uint32_t dsNameLen = 0;
-                ifs.read(reinterpret_cast<char*>(&dsNameLen), sizeof(dsNameLen));
-                std::string dsName(dsNameLen, '\0');
-                ifs.read(dsName.data(), dsNameLen);
+                std::string dsName;
+                if (!readBoundedString(dsName, MAX_CACHE_NAME_LEN)) return false;
 
                 pool->createDataset(dsName);
                 auto ds = pool->getDataset(dsName);
 
                 uint64_t actSize = 0;
-                ifs.read(reinterpret_cast<char*>(&actSize), sizeof(actSize));
+                if (!readExact(&actSize, sizeof(actSize)) || actSize > MAX_CACHE_STREAM_BYTES) {
+                    return false;
+                }
                 if (actSize > 0) {
-                    std::vector<uint8_t> actBuf(actSize);
-                    ifs.read(reinterpret_cast<char*>(actBuf.data()), actSize);
+                    std::vector<uint8_t> actBuf(static_cast<size_t>(actSize));
+                    if (!readExact(actBuf.data(), static_cast<size_t>(actSize))) return false;
                     if (ds) ds->receiveStream(actBuf);
                 }
 
                 uint32_t snapCount = 0;
-                ifs.read(reinterpret_cast<char*>(&snapCount), sizeof(snapCount));
+                if (!readExact(&snapCount, sizeof(snapCount)) || snapCount > MAX_CACHE_SNAPS_PER_DS) {
+                    return false;
+                }
                 for (uint32_t s = 0; s < snapCount; ++s) {
-                    uint32_t sLen = 0;
-                    ifs.read(reinterpret_cast<char*>(&sLen), sizeof(sLen));
-                    std::string sName(sLen, '\0');
-                    ifs.read(sName.data(), sLen);
+                    std::string sName;
+                    if (!readBoundedString(sName, MAX_CACHE_NAME_LEN)) return false;
 
                     uint64_t sSize = 0;
-                    ifs.read(reinterpret_cast<char*>(&sSize), sizeof(sSize));
-                    std::vector<uint8_t> sBuf(sSize);
+                    if (!readExact(&sSize, sizeof(sSize)) || sSize > MAX_CACHE_STREAM_BYTES) {
+                        return false;
+                    }
+                    std::vector<uint8_t> sBuf(static_cast<size_t>(sSize));
                     if (sSize > 0) {
-                        ifs.read(reinterpret_cast<char*>(sBuf.data()), sSize);
+                        if (!readExact(sBuf.data(), static_cast<size_t>(sSize))) return false;
                     }
                     if (ds) {
                         ds->receiveSnapshotStream(sName, curTxg, sBuf);
@@ -234,13 +272,18 @@ public:
                 }
             }
 
-            pools_[pname] = pool;
+            loadedPools[pname] = std::move(pool);
+        }
+
+        for (auto& [pname, pool] : loadedPools) {
+            pools_[pname] = std::move(pool);
         }
         return true;
     }
 
 private:
     TitanZfsSubsystem() = default;
+    mutable std::recursive_mutex mutex_;
     std::map<std::string, std::shared_ptr<ZfsPool>> pools_;
 };
 

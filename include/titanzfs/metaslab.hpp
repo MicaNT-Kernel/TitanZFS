@@ -34,8 +34,12 @@ inline constexpr uint16_t SM_FREE  = 1;
 
 class Metaslab {
 public:
-    Metaslab(uint64_t id, uint64_t startBlock, uint64_t totalBlocks, uint64_t onDiskSmOffset)
-        : id_(id), startBlock_(startBlock), totalBlocks_(totalBlocks), onDiskSmOffset_(onDiskSmOffset) {
+    static constexpr uint64_t DEFAULT_SPACEMAP_MAX_BYTES = 64 * 1024; // 64 KiB dedicated log area
+
+    Metaslab(uint64_t id, uint64_t startBlock, uint64_t totalBlocks, uint64_t onDiskSmOffset,
+             uint64_t smMaxBytes = DEFAULT_SPACEMAP_MAX_BYTES)
+        : id_(id), startBlock_(startBlock), totalBlocks_(totalBlocks),
+          onDiskSmOffset_(onDiskSmOffset), smMaxBytes_(smMaxBytes) {
         // Initially, the entire metaslab is one contiguous free extent
         freeTree_[startBlock_] = totalBlocks_;
         freeBlocks_ = totalBlocks_;
@@ -47,12 +51,13 @@ public:
     [[nodiscard]] uint64_t getFreeBlocks() const noexcept { return freeBlocks_; }
     [[nodiscard]] uint64_t getAllocatedBlocks() const noexcept { return totalBlocks_ - freeBlocks_; }
     [[nodiscard]] uint64_t getSpacemapDiskOffset() const noexcept { return onDiskSmOffset_; }
+    [[nodiscard]] uint64_t getSpacemapMaxBytes() const noexcept { return smMaxBytes_; }
 
     // ------------------------------------------------------------------------
     // Allocate (First-Fit with Extent Splitting)
     // ------------------------------------------------------------------------
     bool allocate(uint64_t requestedBlocks, uint64_t& outBlock) {
-        if (requestedBlocks == 0 || freeBlocks_ < requestedBlocks) return false;
+        if (requestedBlocks == 0 || requestedBlocks > UINT32_MAX || freeBlocks_ < requestedBlocks) return false;
 
         for (auto it = freeTree_.begin(); it != freeTree_.end(); ++it) {
             uint64_t extStart = it->first;
@@ -83,11 +88,28 @@ public:
     }
 
     // ------------------------------------------------------------------------
-    // Free (with Extent Coalescing)
+    // Free (with Double-Free Guard & Extent Coalescing)
     // ------------------------------------------------------------------------
     bool free(uint64_t block, uint64_t blocksToFree) {
-        if (blocksToFree == 0 || block < startBlock_ || block + blocksToFree > startBlock_ + totalBlocks_) {
+        if (blocksToFree == 0 || blocksToFree > UINT32_MAX ||
+            block < startBlock_ ||
+            (block - startBlock_) > totalBlocks_ ||
+            blocksToFree > totalBlocks_ - (block - startBlock_)) {
             return false;
+        }
+
+        const uint64_t freeEnd = block + blocksToFree;
+
+        // Guard against double-free or overlapping free extents
+        auto nextIt = freeTree_.upper_bound(block);
+        if (nextIt != freeTree_.begin()) {
+            auto prevIt = std::prev(nextIt);
+            if (prevIt->first + prevIt->second > block) {
+                return false; // Overlaps already-free preceding extent (double-free)
+            }
+        }
+        if (nextIt != freeTree_.end() && nextIt->first < freeEnd) {
+            return false; // Overlaps already-free succeeding extent (double-free)
         }
 
         // Record free in transaction dirty log
@@ -103,10 +125,8 @@ public:
         uint64_t newStart = block;
         uint64_t newLen = blocksToFree;
 
-        // Check if there is an immediately preceding extent
-        auto it = freeTree_.upper_bound(block);
-        if (it != freeTree_.begin()) {
-            auto prev = std::prev(it);
+        if (nextIt != freeTree_.begin()) {
+            auto prev = std::prev(nextIt);
             if (prev->first + prev->second == block) {
                 newStart = prev->first;
                 newLen += prev->second;
@@ -114,11 +134,10 @@ public:
             }
         }
 
-        // Check if there is an immediately succeeding extent
-        it = freeTree_.find(block + blocksToFree);
-        if (it != freeTree_.end()) {
-            newLen += it->second;
-            freeTree_.erase(it);
+        auto succIt = freeTree_.find(freeEnd);
+        if (succIt != freeTree_.end()) {
+            newLen += succIt->second;
+            freeTree_.erase(succIt);
         }
 
         freeTree_[newStart] = newLen;
@@ -127,15 +146,19 @@ public:
     }
 
     // ------------------------------------------------------------------------
-    // Sync Space Map Log to On-Disk VDEV
+    // Sync Space Map Log to On-Disk VDEV (bounded within reserved log region)
     // ------------------------------------------------------------------------
     Status sync(IVdev& vdev, uint64_t currentTxg) {
         (void)currentTxg;
         if (dirtyRecords_.empty()) return Status::Success;
 
-        // Write dirty space map records to the metaslab's dedicated log area
+        const size_t maxRecords = static_cast<size_t>(smMaxBytes_ / sizeof(SpaceMapRecord));
+        if (persistedRecordCount_ > maxRecords || dirtyRecords_.size() > maxRecords - persistedRecordCount_) {
+            return Status::DiskFull; // Guard against overflowing dedicated spacemap log region
+        }
+
         const size_t bytesToWrite = dirtyRecords_.size() * sizeof(SpaceMapRecord);
-        const uint64_t writeOffset = onDiskSmOffset_ + (persistedRecordCount_ * sizeof(SpaceMapRecord));
+        const uint64_t writeOffset = onDiskSmOffset_ + (static_cast<uint64_t>(persistedRecordCount_) * sizeof(SpaceMapRecord));
 
         Status st = vdev.write(writeOffset, bytesToWrite, dirtyRecords_.data());
         if (st == Status::Success) {
@@ -149,6 +172,11 @@ public:
     // Load and Replay Space Map Log from Disk
     // ------------------------------------------------------------------------
     Status load(IVdev& vdev, size_t recordCount) {
+        const size_t maxRecords = static_cast<size_t>(smMaxBytes_ / sizeof(SpaceMapRecord));
+        if (recordCount > maxRecords) {
+            return Status::InvalidParameter;
+        }
+
         // Reset in-memory free tree: assume all free initially
         freeTree_.clear();
         freeTree_[startBlock_] = totalBlocks_;
@@ -162,15 +190,21 @@ public:
         Status st = vdev.read(onDiskSmOffset_, recordCount * sizeof(SpaceMapRecord), records.data(), nullptr);
         if (st != Status::Success) return st;
 
-        // Replay space map records
+        // Replay space map records with checked bounds
         for (const auto& r : records) {
+            if (r.lengthBlocks == 0 ||
+                r.offsetBlocks > totalBlocks_ ||
+                r.lengthBlocks > totalBlocks_ - r.offsetBlocks) {
+                return Status::InvalidParameter;
+            }
             const uint64_t absBlock = startBlock_ + r.offsetBlocks;
             if (r.action == SM_ALLOC) {
-                // Find and split free extent
                 auto it = freeTree_.upper_bound(absBlock);
                 if (it != freeTree_.begin()) {
                     --it;
-                    if (it->first <= absBlock && it->first + it->second >= absBlock + r.lengthBlocks) {
+                    if (it->first <= absBlock &&
+                        (it->second >= (absBlock - it->first)) &&
+                        (it->second - (absBlock - it->first)) >= r.lengthBlocks) {
                         uint64_t origStart = it->first;
                         uint64_t origLen = it->second;
                         freeTree_.erase(it);
@@ -187,10 +221,9 @@ public:
                     }
                 }
             } else if (r.action == SM_FREE) {
-                // Replay free & coalesce
-                free(absBlock, r.lengthBlocks);
-                // Remove the extra record added by free() during replay
-                if (!dirtyRecords_.empty()) dirtyRecords_.pop_back();
+                if (free(absBlock, r.lengthBlocks)) {
+                    if (!dirtyRecords_.empty()) dirtyRecords_.pop_back();
+                }
             }
         }
 
@@ -211,6 +244,7 @@ private:
     uint64_t startBlock_{0};
     uint64_t totalBlocks_{0};
     uint64_t onDiskSmOffset_{0};
+    uint64_t smMaxBytes_{DEFAULT_SPACEMAP_MAX_BYTES};
     uint64_t freeBlocks_{0};
     size_t persistedRecordCount_{0};
 
@@ -268,15 +302,25 @@ public:
 
 private:
     void initializeMetaslabs() {
-        const uint64_t metaslabCount = std::max<uint64_t>(1, totalBlocks_ / blocksPerMetaslab_);
-        // Reserve the first 4MB (1024 blocks) for Uberblocks, labels, and spacemap logs
-        uint64_t currentStart = 1024;
+        constexpr uint64_t kReservedBlocks = 1024; // First 4 MiB reserved for uberblocks + spacemaps
+        constexpr uint64_t kSpacemapBaseOffset = 256 * 1024;
+        constexpr uint64_t kSpacemapRegionLimit = kReservedBlocks * ZFS_BLOCK_SIZE; // 4 MiB
+        constexpr uint64_t kPerMetaslabLogBytes = Metaslab::DEFAULT_SPACEMAP_MAX_BYTES;
+        constexpr uint64_t kMaxMetaslabsInReservedArea =
+            (kSpacemapRegionLimit - kSpacemapBaseOffset) / kPerMetaslabLogBytes; // 60
+
+        const uint64_t safeBpm = blocksPerMetaslab_ ? blocksPerMetaslab_ : 16384;
+        uint64_t metaslabCount = std::max<uint64_t>(1, totalBlocks_ / safeBpm);
+        if (metaslabCount > kMaxMetaslabsInReservedArea) {
+            metaslabCount = kMaxMetaslabsInReservedArea;
+        }
+
+        uint64_t currentStart = kReservedBlocks;
         uint64_t usablePerMetaslab = (totalBlocks_ > currentStart) ? (totalBlocks_ - currentStart) / metaslabCount : 100;
 
         for (uint64_t i = 0; i < metaslabCount; ++i) {
-            // Dedicate 64KB log space per metaslab inside reserved label area
-            uint64_t smOffset = (256 * 1024) + (i * 64 * 1024);
-            metaslabs_.push_back(std::make_shared<Metaslab>(i, currentStart, usablePerMetaslab, smOffset));
+            uint64_t smOffset = kSpacemapBaseOffset + (i * kPerMetaslabLogBytes);
+            metaslabs_.push_back(std::make_shared<Metaslab>(i, currentStart, usablePerMetaslab, smOffset, kPerMetaslabLogBytes));
             currentStart += usablePerMetaslab;
         }
     }
