@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <iostream>
+#include <utility>
 
 namespace titanzfs {
 
@@ -40,9 +41,10 @@ public:
              uint64_t smMaxBytes = DEFAULT_SPACEMAP_MAX_BYTES)
         : id_(id), startBlock_(startBlock), totalBlocks_(totalBlocks),
           onDiskSmOffset_(onDiskSmOffset), smMaxBytes_(smMaxBytes) {
-        // Initially, the entire metaslab is one contiguous free extent
-        freeTree_[startBlock_] = totalBlocks_;
-        freeBlocks_ = totalBlocks_;
+        if (totalBlocks_ > 0) {
+            freeTree_[startBlock_] = totalBlocks_;
+            freeBlocks_ = totalBlocks_;
+        }
     }
 
     [[nodiscard]] uint64_t getId() const noexcept { return id_; }
@@ -179,7 +181,9 @@ public:
 
         // Reset in-memory free tree: assume all free initially
         freeTree_.clear();
-        freeTree_[startBlock_] = totalBlocks_;
+        if (totalBlocks_ > 0) {
+            freeTree_[startBlock_] = totalBlocks_;
+        }
         freeBlocks_ = totalBlocks_;
         dirtyRecords_.clear();
         persistedRecordCount_ = 0;
@@ -231,6 +235,36 @@ public:
         return Status::Success;
     }
 
+    // ------------------------------------------------------------------------
+    // Restore Exact Free-Extent Tree from MOS SpaceMap Object
+    // ------------------------------------------------------------------------
+    Status loadFromFreeExtents(const std::vector<std::pair<uint64_t, uint64_t>>& extents) {
+        std::map<uint64_t, uint64_t> parsed;
+        uint64_t sumFree = 0;
+        uint64_t lastEnd = startBlock_;
+
+        for (const auto& [extStart, extLen] : extents) {
+            if (extLen == 0) return Status::InvalidParameter;
+            if (extStart < startBlock_ || extStart < lastEnd) return Status::InvalidParameter;
+            if ((extStart - startBlock_) > totalBlocks_ ||
+                extLen > totalBlocks_ - (extStart - startBlock_)) {
+                return Status::InvalidParameter;
+            }
+            parsed[extStart] = extLen;
+            sumFree += extLen;
+            lastEnd = extStart + extLen;
+        }
+
+        freeTree_ = std::move(parsed);
+        freeBlocks_ = sumFree;
+        dirtyRecords_.clear();
+        return Status::Success;
+    }
+
+    void clearDirtyLog() noexcept {
+        dirtyRecords_.clear();
+    }
+
     [[nodiscard]] size_t getPersistedRecordCount() const noexcept {
         return persistedRecordCount_;
     }
@@ -258,13 +292,42 @@ private:
 
 class MetaslabGroup {
 public:
-    explicit MetaslabGroup(uint64_t totalBlocks, uint64_t blocksPerMetaslab = 16384) // 64MB metaslabs by default (16384 * 4KB)
-        : totalBlocks_(totalBlocks), blocksPerMetaslab_(blocksPerMetaslab) {
+    // Construct MetaslabGroup covering the usable region between front (L0,L1) and back (L2,L3) Vdev Labels
+    explicit MetaslabGroup(uint64_t totalBlocks, uint64_t blocksPerMetaslab = 16384)
+        : blocksPerMetaslab_(blocksPerMetaslab) {
+        const uint64_t labelBlocks = VDEV_LABEL_START_BYTES / ZFS_BLOCK_SIZE; // 128 blocks (512 KiB)
+        const uint64_t alignedBytes = VdevAlignedSize(totalBlocks * ZFS_BLOCK_SIZE);
+        const uint64_t alignedBlocks = alignedBytes / ZFS_BLOCK_SIZE;
+
+        if (alignedBlocks > labelBlocks * 2) {
+            dataStartBlock_ = labelBlocks;
+            dataEndBlock_ = alignedBlocks - labelBlocks;
+        } else {
+            dataStartBlock_ = labelBlocks;
+            dataEndBlock_ = labelBlocks; // Tiny <= 1 MiB device has no data region between L0/L1 and L2/L3
+        }
         initializeMetaslabs();
     }
 
+    // Explicit data range constructor (used during cold pool import from on-disk MOS)
+    MetaslabGroup(uint64_t dataStartBlock, uint64_t dataEndBlock, uint64_t metaslabCount, bool /*explicitRange*/)
+        : dataStartBlock_(dataStartBlock),
+          dataEndBlock_(dataEndBlock) {
+        const uint64_t usableTotal = (dataEndBlock_ > dataStartBlock_) ? (dataEndBlock_ - dataStartBlock_) : 0;
+        if (usableTotal == 0 || metaslabCount == 0) return;
+
+        const uint64_t count = std::min<uint64_t>(metaslabCount, std::max<uint64_t>(1, usableTotal));
+        const uint64_t basePer = usableTotal / count;
+        const uint64_t rem = usableTotal % count;
+        uint64_t cur = dataStartBlock_;
+        for (uint64_t i = 0; i < count; ++i) {
+            const uint64_t len = basePer + ((i < rem) ? 1ULL : 0ULL);
+            metaslabs_.push_back(std::make_shared<Metaslab>(i, cur, len, 0, Metaslab::DEFAULT_SPACEMAP_MAX_BYTES));
+            cur += len;
+        }
+    }
+
     bool allocate(uint64_t blocks, uint64_t& outBlock) {
-        // Iterate through metaslabs to find one with sufficient free space
         for (auto& ms : metaslabs_) {
             if (ms->allocate(blocks, outBlock)) {
                 return true;
@@ -284,10 +347,21 @@ public:
 
     Status sync(IVdev& vdev, uint64_t currentTxg) {
         for (auto& ms : metaslabs_) {
-            Status st = ms->sync(vdev, currentTxg);
-            if (st != Status::Success) return st;
+            if (ms->getSpacemapDiskOffset() > 0) {
+                Status st = ms->sync(vdev, currentTxg);
+                if (st != Status::Success) return st;
+            } else {
+                ms->clearDirtyLog();
+            }
         }
         return Status::Success;
+    }
+
+    [[nodiscard]] uint64_t getDataStartBlock() const noexcept { return dataStartBlock_; }
+    [[nodiscard]] uint64_t getDataEndBlock() const noexcept { return dataEndBlock_; }
+
+    [[nodiscard]] uint64_t getTotalUsableBlocks() const noexcept {
+        return (dataEndBlock_ > dataStartBlock_) ? (dataEndBlock_ - dataStartBlock_) : 0;
     }
 
     [[nodiscard]] uint64_t getTotalFreeBlocks() const noexcept {
@@ -296,36 +370,41 @@ public:
         return freeSum;
     }
 
+    [[nodiscard]] uint64_t getTotalAllocatedBlocks() const noexcept {
+        uint64_t allocSum = 0;
+        for (const auto& ms : metaslabs_) allocSum += ms->getAllocatedBlocks();
+        return allocSum;
+    }
+
     [[nodiscard]] const std::vector<std::shared_ptr<Metaslab>>& getMetaslabs() const noexcept {
         return metaslabs_;
     }
 
 private:
     void initializeMetaslabs() {
-        constexpr uint64_t kReservedBlocks = 1024; // First 4 MiB reserved for uberblocks + spacemaps
-        constexpr uint64_t kSpacemapBaseOffset = 256 * 1024;
-        constexpr uint64_t kSpacemapRegionLimit = kReservedBlocks * ZFS_BLOCK_SIZE; // 4 MiB
-        constexpr uint64_t kPerMetaslabLogBytes = Metaslab::DEFAULT_SPACEMAP_MAX_BYTES;
-        constexpr uint64_t kMaxMetaslabsInReservedArea =
-            (kSpacemapRegionLimit - kSpacemapBaseOffset) / kPerMetaslabLogBytes; // 60
+        const uint64_t usableTotal = (dataEndBlock_ > dataStartBlock_) ? (dataEndBlock_ - dataStartBlock_) : 0;
+        if (usableTotal == 0) return;
 
+        constexpr uint64_t kMaxMetaslabs = 64;
         const uint64_t safeBpm = blocksPerMetaslab_ ? blocksPerMetaslab_ : 16384;
-        uint64_t metaslabCount = std::max<uint64_t>(1, totalBlocks_ / safeBpm);
-        if (metaslabCount > kMaxMetaslabsInReservedArea) {
-            metaslabCount = kMaxMetaslabsInReservedArea;
-        }
+        uint64_t metaslabCount = std::max<uint64_t>(1, (usableTotal + safeBpm - 1) / safeBpm);
+        if (metaslabCount > kMaxMetaslabs) metaslabCount = kMaxMetaslabs;
+        if (metaslabCount > usableTotal) metaslabCount = usableTotal;
 
-        uint64_t currentStart = kReservedBlocks;
-        uint64_t usablePerMetaslab = (totalBlocks_ > currentStart) ? (totalBlocks_ - currentStart) / metaslabCount : 100;
+        const uint64_t basePer = usableTotal / metaslabCount;
+        const uint64_t rem = usableTotal % metaslabCount;
+        uint64_t currentStart = dataStartBlock_;
 
         for (uint64_t i = 0; i < metaslabCount; ++i) {
-            uint64_t smOffset = kSpacemapBaseOffset + (i * kPerMetaslabLogBytes);
-            metaslabs_.push_back(std::make_shared<Metaslab>(i, currentStart, usablePerMetaslab, smOffset, kPerMetaslabLogBytes));
-            currentStart += usablePerMetaslab;
+            const uint64_t len = basePer + ((i < rem) ? 1ULL : 0ULL);
+            // MOS-backed SpaceMaps persist via CoW BlockPointers (onDiskSmOffset=0 avoids overwriting Vdev Labels)
+            metaslabs_.push_back(std::make_shared<Metaslab>(i, currentStart, len, 0, Metaslab::DEFAULT_SPACEMAP_MAX_BYTES));
+            currentStart += len;
         }
     }
 
-    uint64_t totalBlocks_{0};
+    uint64_t dataStartBlock_{0};
+    uint64_t dataEndBlock_{0};
     uint64_t blocksPerMetaslab_{16384};
     std::vector<std::shared_ptr<Metaslab>> metaslabs_;
 };

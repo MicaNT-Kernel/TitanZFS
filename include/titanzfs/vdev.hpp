@@ -23,6 +23,7 @@ public:
 
     virtual Status read(uint64_t offset, size_t size, void* buffer, const Checksum256* verifyChecksum = nullptr) = 0;
     virtual Status write(uint64_t offset, size_t size, const void* buffer) = 0;
+    virtual Status flush() { return Status::Success; }
 };
 
 // ============================================================================
@@ -149,6 +150,17 @@ public:
         return st;
     }
 
+    Status flush() override {
+        if (!dev_ || !dev_->isOnline() || state_ == VdevState::Faulted) {
+            return Status::NoSuchDevice;
+        }
+        return dev_->flush();
+    }
+
+    [[nodiscard]] std::shared_ptr<IBlockDevice> getBlockDevice() const noexcept {
+        return dev_;
+    }
+
 private:
     uint64_t guid_{0};
     std::string name_;
@@ -262,6 +274,16 @@ public:
             if (child->write(offset, size, buffer) == Status::Success) {
                 ++successCount;
             }
+        }
+        return (successCount > 0) ? Status::Success : Status::DeviceError;
+    }
+
+    Status flush() override {
+        if (children_.empty()) return Status::NoSuchDevice;
+        size_t successCount = 0;
+        for (auto& child : children_) {
+            if (child->getState() == VdevState::Faulted) continue;
+            if (child->flush() == Status::Success) ++successCount;
         }
         return (successCount > 0) ? Status::Success : Status::DeviceError;
     }
@@ -466,6 +488,16 @@ public:
             done += chunk;
         }
 
+        return Status::Success;
+    }
+
+    Status flush() override {
+        if (children_.size() < 3) return Status::NoSuchDevice;
+        for (auto& child : children_) {
+            if (child->getState() == VdevState::Online) {
+                child->flush();
+            }
+        }
         return Status::Success;
     }
 

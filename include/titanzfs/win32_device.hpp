@@ -22,12 +22,115 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <cerrno>
 #endif
 
 namespace titanzfs {
 
 // ============================================================================
-// Production Win32 Raw Physical Drive & Raw Image Block Device
+// Production In-Memory Block Device (Thread-Safe, Raw Byte Access for Testing)
+// ============================================================================
+
+class MemoryBlockDevice : public IBlockDevice {
+public:
+    MemoryBlockDevice(std::string name, uint64_t totalBlocks, uint64_t blockSize = ZFS_BLOCK_SIZE)
+        : name_(std::move(name)),
+          totalBlocks_(totalBlocks),
+          blockSize_(blockSize),
+          storage_(static_cast<size_t>(totalBlocks * blockSize), 0) {}
+
+    [[nodiscard]] uint64_t getBlockSize() const noexcept override { return blockSize_; }
+    [[nodiscard]] uint64_t getTotalBlocks() const noexcept override { return totalBlocks_; }
+
+    Status readBlocks(uint64_t lba, uint64_t count, void* buffer) override {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (!online_) return Status::NoSuchDevice;
+        if (blockSize_ == 0) return Status::DeviceError;
+        if (count == 0) return Status::Success;
+        if (!buffer) return Status::InvalidParameter;
+        if (lba > totalBlocks_ || count > totalBlocks_ - lba) return Status::InvalidParameter;
+        if (lba > UINT64_MAX / blockSize_ || count > UINT64_MAX / blockSize_) return Status::InvalidParameter;
+
+        const uint64_t offset = lba * blockSize_;
+        const uint64_t bytes = count * blockSize_;
+        if (offset > storage_.size() || bytes > storage_.size() - offset) {
+            return Status::InvalidParameter;
+        }
+        std::memcpy(buffer, storage_.data() + offset, static_cast<size_t>(bytes));
+        return Status::Success;
+    }
+
+    Status writeBlocks(uint64_t lba, uint64_t count, const void* buffer) override {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (!online_) return Status::NoSuchDevice;
+        if (blockSize_ == 0) return Status::DeviceError;
+        if (count == 0) return Status::Success;
+        if (!buffer) return Status::InvalidParameter;
+        if (lba > totalBlocks_ || count > totalBlocks_ - lba) return Status::InvalidParameter;
+        if (lba > UINT64_MAX / blockSize_ || count > UINT64_MAX / blockSize_) return Status::InvalidParameter;
+
+        const uint64_t offset = lba * blockSize_;
+        const uint64_t bytes = count * blockSize_;
+        if (offset > storage_.size() || bytes > storage_.size() - offset) {
+            return Status::InvalidParameter;
+        }
+        std::memcpy(storage_.data() + offset, buffer, static_cast<size_t>(bytes));
+        return Status::Success;
+    }
+
+    Status flush() override {
+        return online_ ? Status::Success : Status::NoSuchDevice;
+    }
+
+    [[nodiscard]] bool isOnline() const noexcept override {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        return online_;
+    }
+
+    void setOnline(bool online) noexcept override {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        online_ = online;
+    }
+
+    [[nodiscard]] const std::string& getDeviceName() const noexcept override { return name_; }
+
+    // Direct raw-media corruption/inspection helpers for scrub & self-healing verification
+    void corruptByte(uint64_t byteOffset, uint8_t xorMask = 0xFF) {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (byteOffset < storage_.size()) {
+            storage_[static_cast<size_t>(byteOffset)] ^= xorMask;
+        }
+    }
+
+    void writeRawBytes(uint64_t byteOffset, std::span<const uint8_t> bytes) {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (byteOffset <= storage_.size() && bytes.size() <= storage_.size() - byteOffset) {
+            std::memcpy(storage_.data() + byteOffset, bytes.data(), bytes.size());
+        }
+    }
+
+    bool readRawBytes(uint64_t byteOffset, std::span<uint8_t> out) const {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (byteOffset > storage_.size() || out.size() > storage_.size() - byteOffset) {
+            return false;
+        }
+        std::memcpy(out.data(), storage_.data() + byteOffset, out.size());
+        return true;
+    }
+
+    [[nodiscard]] size_t rawSize() const noexcept { return storage_.size(); }
+
+private:
+    mutable std::mutex ioMutex_;
+    std::string name_;
+    uint64_t totalBlocks_{0};
+    uint64_t blockSize_{ZFS_BLOCK_SIZE};
+    bool online_{true};
+    std::vector<uint8_t> storage_;
+};
+
+// ============================================================================
+// Production Win32/POSIX Raw Physical Drive & File-Backed Block Device
 // ============================================================================
 
 class Win32BlockDevice : public IBlockDevice {
@@ -64,6 +167,10 @@ public:
 
     [[nodiscard]] const std::string& getDeviceName() const noexcept override {
         return name_;
+    }
+
+    [[nodiscard]] const std::string& getTargetPath() const noexcept {
+        return targetPath_;
     }
 
     [[nodiscard]] bool isPhysicalDrive() const noexcept {
@@ -124,8 +231,19 @@ public:
 #else
         if (fd_ < 0) return Status::NoSuchDevice;
         if (bytesToRead > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return Status::InvalidParameter;
-        ssize_t res = pread(fd_, buffer, static_cast<size_t>(bytesToRead), static_cast<off_t>(offset));
-        return (res == static_cast<ssize_t>(bytesToRead)) ? Status::Success : Status::DeviceError;
+        auto* dst = static_cast<uint8_t*>(buffer);
+        size_t done = 0;
+        const size_t total = static_cast<size_t>(bytesToRead);
+        while (done < total) {
+            ssize_t res = pread(fd_, dst + done, total - done, static_cast<off_t>(offset + done));
+            if (res < 0) {
+                if (errno == EINTR) continue;
+                return Status::DeviceError;
+            }
+            if (res == 0) return Status::DeviceError;
+            done += static_cast<size_t>(res);
+        }
+        return Status::Success;
 #endif
     }
 
@@ -181,9 +299,46 @@ public:
 #else
         if (fd_ < 0) return Status::NoSuchDevice;
         if (bytesToWrite > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return Status::InvalidParameter;
-        ssize_t res = pwrite(fd_, buffer, static_cast<size_t>(bytesToWrite), static_cast<off_t>(offset));
-        return (res == static_cast<ssize_t>(bytesToWrite)) ? Status::Success : Status::DeviceError;
+        const auto* src = static_cast<const uint8_t*>(buffer);
+        size_t done = 0;
+        const size_t total = static_cast<size_t>(bytesToWrite);
+        while (done < total) {
+            ssize_t res = pwrite(fd_, src + done, total - done, static_cast<off_t>(offset + done));
+            if (res < 0) {
+                if (errno == EINTR) continue;
+                return Status::DeviceError;
+            }
+            if (res == 0) return Status::DeviceError;
+            done += static_cast<size_t>(res);
+        }
+        return Status::Success;
 #endif
+    }
+
+    Status flush() override {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (!isOnline_) return Status::NoSuchDevice;
+#ifdef _WIN32
+        if (handle_ == INVALID_HANDLE_VALUE) return Status::NoSuchDevice;
+        return FlushFileBuffers(handle_) ? Status::Success : Status::DeviceError;
+#else
+        if (fd_ < 0) return Status::NoSuchDevice;
+        return (fsync(fd_) == 0) ? Status::Success : Status::DeviceError;
+#endif
+    }
+
+    // Corrupt a single raw byte on the backing file (for real bit-rot verification tests)
+    Status corruptByte(uint64_t byteOffset, uint8_t xorMask = 0xFF) {
+        if (blockSize_ == 0) return Status::DeviceError;
+        const uint64_t lba = byteOffset / blockSize_;
+        const uint64_t inBlock = byteOffset % blockSize_;
+        std::vector<uint8_t> sec(static_cast<size_t>(blockSize_), 0);
+        Status st = readBlocks(lba, 1, sec.data());
+        if (st != Status::Success) return st;
+        sec[static_cast<size_t>(inBlock)] ^= xorMask;
+        st = writeBlocks(lba, 1, sec.data());
+        if (st == Status::Success) flush();
+        return st;
     }
 
 private:
@@ -302,11 +457,13 @@ private:
         std::lock_guard<std::mutex> lock(ioMutex_);
 #ifdef _WIN32
         if (handle_ != INVALID_HANDLE_VALUE) {
+            FlushFileBuffers(handle_);
             CloseHandle(handle_);
             handle_ = INVALID_HANDLE_VALUE;
         }
 #else
         if (fd_ >= 0) {
+            fsync(fd_);
             close(fd_);
             fd_ = -1;
         }
@@ -329,6 +486,9 @@ private:
     int fd_{-1};
 #endif
 };
+
+// Cross-platform alias matching TitanFS naming conventions
+using FileBlockDevice = Win32BlockDevice;
 
 // Convenience factory for raw block devices
 inline std::shared_ptr<IBlockDevice> CreateWin32BlockDevice(

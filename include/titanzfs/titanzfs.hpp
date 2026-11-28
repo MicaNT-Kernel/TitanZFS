@@ -2,6 +2,7 @@
 
 #include "titanzfs/types.hpp"
 #include "titanzfs/fletcher4.hpp"
+#include "titanzfs/nvlist.hpp"
 #include "titanzfs/vdev.hpp"
 #include "titanzfs/dmu.hpp"
 #include "titanzfs/spa.hpp"
@@ -221,7 +222,13 @@ public:
                 rootVdev = childVdevs[0];
             }
 
-            auto pool = std::make_shared<ZfsPool>(pname, rootVdev);
+            // Prefer real cold-import from on-disk ZFS Vdev Labels + Uberblock + MOS if present
+            Status importSt = Status::DataChecksumError;
+            auto pool = rootVdev ? ZfsPool::importPool(rootVdev, &importSt) : nullptr;
+            const bool importedFromDisk = (pool != nullptr && importSt == Status::Success);
+            if (!importedFromDisk) {
+                pool = std::make_shared<ZfsPool>(pname, rootVdev);
+            }
             pool->setVdevType(vtype);
             pool->setDevicePaths(devPaths);
 
@@ -237,7 +244,9 @@ public:
                 std::string dsName;
                 if (!readBoundedString(dsName, MAX_CACHE_NAME_LEN)) return false;
 
-                pool->createDataset(dsName);
+                if (!importedFromDisk) {
+                    pool->createDataset(dsName);
+                }
                 auto ds = pool->getDataset(dsName);
 
                 uint64_t actSize = 0;
@@ -247,7 +256,7 @@ public:
                 if (actSize > 0) {
                     std::vector<uint8_t> actBuf(static_cast<size_t>(actSize));
                     if (!readExact(actBuf.data(), static_cast<size_t>(actSize))) return false;
-                    if (ds) ds->receiveStream(actBuf);
+                    if (!importedFromDisk && ds) ds->receiveStream(actBuf);
                 }
 
                 uint32_t snapCount = 0;
@@ -266,7 +275,7 @@ public:
                     if (sSize > 0) {
                         if (!readExact(sBuf.data(), static_cast<size_t>(sSize))) return false;
                     }
-                    if (ds) {
+                    if (!importedFromDisk && ds) {
                         ds->receiveSnapshotStream(sName, curTxg, sBuf);
                     }
                 }

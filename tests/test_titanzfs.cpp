@@ -685,6 +685,686 @@ int main() {
     std::cout << "PASSED\n";
 #endif
 
+    // ------------------------------------------------------------------------
+    // Test 17: 4x Vdev Labels (L0-L3), NVList Config & Corrupt Uberblock Fallback
+    // ------------------------------------------------------------------------
+    std::cout << "[TEST 17] 4x Vdev Labels (L0-L3), NVList & Corrupt Uberblock Recovery... ";
+    {
+        auto dev = std::make_shared<titanzfs::MemoryBlockDevice>("LabelDev", 2048, 4096); // 8 MiB
+        auto vdev = std::make_shared<titanzfs::DiskVdev>(0x1701, "vdev-lbl", dev);
+
+        uint64_t txgBeforeMut = 0;
+        uint64_t txgAfterMut = 0;
+        uint64_t savedPoolGuid = 0;
+        {
+            auto pool = titanzfs::ZfsPool::createPool("lblpool", vdev);
+            TEST_CHECK(pool != nullptr);
+            savedPoolGuid = pool->getPoolGuid();
+            TEST_CHECK(pool->createDataset("lblpool/cfg") == titanzfs::Status::Success);
+            auto ds = pool->getDataset("lblpool/cfg");
+            TEST_CHECK(ds != nullptr);
+            const std::string v1 = "Stable Committed State TXG-N";
+            TEST_CHECK(ds->writeFile("state.txt", v1.data(), v1.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+            txgBeforeMut = pool->getCurrentTxg();
+
+            // Verify ALL 4 Vdev Labels (L0, L1 at start; L2, L3 at end) have valid NVList + ZioEck + Uberblock at txg % 128
+            const uint64_t totalBytes = dev->getTotalBytes();
+            const uint64_t slot = txgBeforeMut % titanzfs::UBERBLOCK_RING_SLOTS;
+            for (uint32_t lbl = 0; lbl < titanzfs::VDEV_LABEL_COUNT; ++lbl) {
+                const uint64_t lblOff = titanzfs::VdevLabelOffset(totalBytes, lbl);
+                std::vector<uint8_t> phys(static_cast<size_t>(titanzfs::VDEV_PHYS_SIZE));
+                TEST_CHECK(dev->readRawBytes(lblOff + titanzfs::VDEV_PHYS_OFFSET, phys));
+                TEST_CHECK(titanzfs::Fletcher4::VerifyZioEck(phys));
+
+                titanzfs::NvList nvl;
+                std::span<const uint8_t> nvlSpan(phys.data(), phys.size() - sizeof(titanzfs::ZioEck));
+                TEST_CHECK(titanzfs::NvList::decode(nvlSpan, nvl));
+                TEST_CHECK(nvl.getString("name").value_or("") == "lblpool");
+                TEST_CHECK(nvl.getUint64("version").value_or(0) == titanzfs::SPA_VERSION);
+                TEST_CHECK(nvl.getUint64("pool_guid").value_or(0) == savedPoolGuid);
+                TEST_CHECK(nvl.getNvList("vdev_tree") != nullptr);
+
+                std::vector<uint8_t> ubBuf(titanzfs::UBERBLOCK_SIZE);
+                TEST_CHECK(dev->readRawBytes(lblOff + titanzfs::VDEV_UBERBLOCK_OFFSET + slot * titanzfs::UBERBLOCK_SIZE, ubBuf));
+                TEST_CHECK(titanzfs::Fletcher4::VerifyZioEck(ubBuf));
+                titanzfs::Uberblock ub{};
+                std::memcpy(&ub, ubBuf.data(), sizeof(ub));
+                TEST_CHECK(ub.magic == titanzfs::UBERBLOCK_MAGIC_LE);
+                TEST_CHECK(ub.txg == txgBeforeMut);
+                TEST_CHECK(!ub.rootBp.isHole());
+            }
+
+            // Now commit TXG N+1 with modified data
+            const std::string v2 = "Unstable Future State TXG-N+1";
+            TEST_CHECK(ds->writeFile("state.txt", v2.data(), v2.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+            txgAfterMut = pool->getCurrentTxg();
+            TEST_CHECK(txgAfterMut == txgBeforeMut + 1);
+        }
+
+        // Corrupt TXG N+1 uberblock across ALL 4 labels (L0-L3) to simulate torn/corrupted newest commit
+        const uint64_t totalBytes = dev->getTotalBytes();
+        const uint64_t badSlot = txgAfterMut % titanzfs::UBERBLOCK_RING_SLOTS;
+        for (uint32_t lbl = 0; lbl < titanzfs::VDEV_LABEL_COUNT; ++lbl) {
+            const uint64_t ubOff = titanzfs::VdevLabelOffset(totalBytes, lbl) +
+                                   titanzfs::VDEV_UBERBLOCK_OFFSET + badSlot * titanzfs::UBERBLOCK_SIZE;
+            dev->corruptByte(ubOff + 24, 0x55);
+        }
+
+        // Cold import must skip corrupted TXG N+1 uberblocks and recover TXG N cleanly!
+        auto vdevCold = std::make_shared<titanzfs::DiskVdev>(0x1701, "vdev-lbl-cold", dev);
+        titanzfs::Status importSt = titanzfs::Status::DeviceError;
+        auto imported = titanzfs::ZfsPool::importPool(vdevCold, &importSt);
+        TEST_CHECK(importSt == titanzfs::Status::Success && imported != nullptr);
+        TEST_CHECK(imported->getName() == "lblpool");
+        TEST_CHECK(imported->getPoolGuid() == savedPoolGuid);
+        TEST_CHECK(imported->getCurrentTxg() == txgBeforeMut);
+
+        auto dsCold = imported->getDataset("lblpool/cfg");
+        TEST_CHECK(dsCold != nullptr);
+        std::vector<uint8_t> recovered;
+        TEST_CHECK(dsCold->readFile("state.txt", recovered) == titanzfs::Status::Success);
+        TEST_CHECK(std::string(recovered.begin(), recovered.end()) == "Stable Committed State TXG-N");
+    }
+    std::cout << "PASSED\n";
+
+    // ------------------------------------------------------------------------
+    // Test 18: Full Cold-Remount Persistence on MemoryBlockDevice
+    //          (Datasets, Nested Dirs, Small & >64 KiB Multi-Block Files, LZ4, Rename, CoW Snapshots)
+    // ------------------------------------------------------------------------
+    std::cout << "[TEST 18] Cold-Remount Persistence on MemoryBlockDevice... ";
+    {
+        auto memDev = std::make_shared<titanzfs::MemoryBlockDevice>("MemPersist0", 4096, 4096); // 16 MiB
+
+        // Prepare deterministic payloads: small, >64 KiB compressible (LZ4 + L1 indirect), >64 KiB incompressible (L1 indirect)
+        const std::string smallV1 = "Small config v1: checksum=fletcher4\n";
+        const std::string smallV2 = "Small config v2: OVERWRITTEN after snapshot!\n";
+
+        std::vector<uint8_t> bigCompV1(96 * 1024); // 96 KiB (>64 KiB, 6x 16 KiB blocks -> L1 indirect + LZ4!)
+        const std::string rep = "TitanZFS-Persistent-CoW-Merkle-Tree-Block-Payload-2026! ";
+        for (size_t i = 0; i < bigCompV1.size(); ++i) {
+            bigCompV1[i] = static_cast<uint8_t>(rep[i % rep.size()]);
+        }
+
+        std::vector<uint8_t> bigCompV2(80 * 1024); // 80 KiB overwritten live version
+        const std::string rep2 = "LIVE-POST-SNAPSHOT-DATA-9876543210-ZFS-COW! ";
+        for (size_t i = 0; i < bigCompV2.size(); ++i) {
+            bigCompV2[i] = static_cast<uint8_t>(rep2[i % rep2.size()]);
+        }
+
+        std::vector<uint8_t> bigRandom(88 * 1024); // 88 KiB (>64 KiB incompressible -> L1 indirect + raw!)
+        uint32_t rng = 0x13579BDFu;
+        for (size_t i = 0; i < bigRandom.size(); ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            bigRandom[i] = static_cast<uint8_t>((rng >> 16) & 0xFF);
+        }
+
+        uint64_t expectedTxg = 0;
+        uint64_t expectedFreeBlocks = 0;
+        uint64_t expectedAllocBlocks = 0;
+
+        {
+            auto vdev = std::make_shared<titanzfs::DiskVdev>(0x1801, "mem0", memDev);
+            auto pool = titanzfs::ZfsPool::createPool("memtank", vdev);
+            TEST_CHECK(pool != nullptr);
+
+            TEST_CHECK(pool->createDataset("memtank/work") == titanzfs::Status::Success);
+            TEST_CHECK(pool->createDataset("memtank/archive") == titanzfs::Status::Success);
+            auto work = pool->getDataset("memtank/work");
+            auto arch = pool->getDataset("memtank/archive");
+            TEST_CHECK(work != nullptr && arch != nullptr);
+            work->setMountPoint("Z:");
+
+            // Nested directories
+            TEST_CHECK(work->createDirectory("projects", pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(work->createDirectory("projects/kernel", pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(work->createDirectory("projects/kernel/drivers", pool->getCurrentTxg()) == titanzfs::Status::Success);
+
+            // Files before snapshot
+            TEST_CHECK(work->writeFile("projects/config.ini", smallV1.data(), smallV1.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(work->writeFile("projects/kernel/big_text.log", bigCompV1.data(), bigCompV1.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(work->writeFile("projects/kernel/drivers/temp_del.txt", "delete me later", 15, pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(work->writeFile("projects/old_name.txt", "renamed payload", 15, pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(arch->writeFile("random_blob.bin", bigRandom.data(), bigRandom.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+
+            // Verify >64 KiB files genuinely created L1 indirect blocks on disk!
+            std::vector<titanzfs::BlockPointer> dataBps, indBps;
+            TEST_CHECK(work->getFileBlockPointers("projects/kernel/big_text.log", dataBps, &indBps) == titanzfs::Status::Success);
+            TEST_CHECK(dataBps.size() == 6); // 96 KiB / 16 KiB = 6 blocks
+            TEST_CHECK(indBps.size() >= 1);  // L1 indirect block allocated!
+            TEST_CHECK(titanzfs::GetCompressionType(dataBps[0]) == titanzfs::BP_COMP_LZ4);
+
+            // Take CoW snapshot @before_edits
+            TEST_CHECK(work->createSnapshot("before_edits", pool->getCurrentTxg()) == titanzfs::Status::Success);
+
+            // Mutate live dataset: overwrite small & >64 KiB file, delete file, rename file
+            TEST_CHECK(work->writeFile("projects/config.ini", smallV2.data(), smallV2.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(work->writeFile("projects/kernel/big_text.log", bigCompV2.data(), bigCompV2.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(work->removeFile("projects/kernel/drivers/temp_del.txt") == titanzfs::Status::Success);
+            TEST_CHECK(work->renameFile("projects/old_name.txt", "projects/new_name.txt", pool->getCurrentTxg()) == titanzfs::Status::Success);
+
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+            expectedTxg = pool->getCurrentTxg();
+            expectedFreeBlocks = pool->getMetaslabGroup()->getTotalFreeBlocks();
+            expectedAllocBlocks = pool->getMetaslabGroup()->getTotalAllocatedBlocks();
+            TEST_CHECK(expectedAllocBlocks > 0);
+            // Pool object completely destroyed when leaving this scope!
+        }
+
+        // Cold import into a brand-new ZfsPool purely from memDev
+        titanzfs::Status importSt = titanzfs::Status::DeviceError;
+        auto coldPool = titanzfs::ZfsPool::importPoolFromDevices({ memDev }, &importSt);
+        TEST_CHECK(importSt == titanzfs::Status::Success && coldPool != nullptr);
+        TEST_CHECK(coldPool->getName() == "memtank");
+        TEST_CHECK(coldPool->getCurrentTxg() == expectedTxg);
+        TEST_CHECK(coldPool->getMetaslabGroup()->getTotalFreeBlocks() == expectedFreeBlocks);
+        TEST_CHECK(coldPool->getMetaslabGroup()->getTotalAllocatedBlocks() == expectedAllocBlocks);
+
+        auto coldWork = coldPool->getDataset("memtank/work");
+        auto coldArch = coldPool->getDataset("memtank/archive");
+        TEST_CHECK(coldWork != nullptr && coldArch != nullptr);
+        TEST_CHECK(coldWork->getMountPoint() == "Z:");
+
+        // Nested directories preserved
+        TEST_CHECK(coldWork->isDirectory("projects"));
+        TEST_CHECK(coldWork->isDirectory("projects/kernel"));
+        TEST_CHECK(coldWork->isDirectory("projects/kernel/drivers"));
+
+        // Deleted & renamed paths accurate in live dataset
+        TEST_CHECK(!coldWork->fileExists("projects/kernel/drivers/temp_del.txt"));
+        TEST_CHECK(!coldWork->fileExists("projects/old_name.txt"));
+        TEST_CHECK(coldWork->fileExists("projects/new_name.txt"));
+
+        std::vector<uint8_t> buf;
+        TEST_CHECK(coldWork->readFile("projects/new_name.txt", buf) == titanzfs::Status::Success);
+        TEST_CHECK(std::string(buf.begin(), buf.end()) == "renamed payload");
+
+        // Live files match exact post-overwrite bytes
+        TEST_CHECK(coldWork->readFile("projects/config.ini", buf) == titanzfs::Status::Success);
+        TEST_CHECK(std::string(buf.begin(), buf.end()) == smallV2);
+
+        TEST_CHECK(coldWork->readFile("projects/kernel/big_text.log", buf) == titanzfs::Status::Success);
+        TEST_CHECK(buf == bigCompV2);
+
+        TEST_CHECK(coldArch->readFile("random_blob.bin", buf) == titanzfs::Status::Success);
+        TEST_CHECK(buf == bigRandom);
+
+        // CoW Snapshot @before_edits preserves exact pre-overwrite bytes & pre-delete file!
+        TEST_CHECK(coldWork->snapshotFileExists("before_edits", "projects/kernel/drivers/temp_del.txt"));
+        TEST_CHECK(coldWork->readSnapshotFile("before_edits", "projects/kernel/drivers/temp_del.txt", buf) == titanzfs::Status::Success);
+        TEST_CHECK(std::string(buf.begin(), buf.end()) == "delete me later");
+
+        TEST_CHECK(coldWork->readSnapshotFile("before_edits", "projects/config.ini", buf) == titanzfs::Status::Success);
+        TEST_CHECK(std::string(buf.begin(), buf.end()) == smallV1);
+
+        TEST_CHECK(coldWork->readSnapshotFile("before_edits", "projects/kernel/big_text.log", buf) == titanzfs::Status::Success);
+        TEST_CHECK(buf == bigCompV1);
+
+        // Scrub the cold-imported pool -> 0 errors!
+        uint64_t scrubbed = 0, repaired = 0, detected = 0;
+        TEST_CHECK(coldPool->scrubPool(scrubbed, repaired, detected) == titanzfs::Status::Success);
+        TEST_CHECK(scrubbed > 10 && repaired == 0 && detected == 0);
+    }
+    std::cout << "PASSED\n";
+
+    // ------------------------------------------------------------------------
+    // Test 19: Full Cold-Remount Persistence on Real FileBlockDevice
+    // ------------------------------------------------------------------------
+    std::cout << "[TEST 19] Cold-Remount Persistence on Real FileBlockDevice... ";
+    {
+        const std::string imgPath = "titanzfs_cold_persist_test.img";
+        {
+            std::error_code ec;
+            std::filesystem::remove(imgPath, ec);
+        }
+
+        const std::string liveText = "Live file after snapshot on real FileBlockDevice!";
+        const std::string snapText = "Original pre-snapshot file on real FileBlockDevice!";
+        std::vector<uint8_t> bigFile(104 * 1024); // 104 KiB (>64 KiB, multi-block with L1 indirect)
+        for (size_t i = 0; i < bigFile.size(); ++i) {
+            bigFile[i] = static_cast<uint8_t>(((i * 37) ^ (i >> 5)) & 0xFF);
+        }
+        std::vector<uint8_t> bigFileV2(72 * 1024, 0x7A);
+        for (size_t i = 0; i < bigFileV2.size(); i += 17) bigFileV2[i] = static_cast<uint8_t>(i & 0xFF);
+
+        uint64_t savedTxg = 0;
+        {
+            auto fdev = std::make_shared<titanzfs::FileBlockDevice>("file0", imgPath, 4096, 16ULL * 1024 * 1024);
+            TEST_CHECK(fdev->isOnline());
+            auto vdev = std::make_shared<titanzfs::DiskVdev>(0x1901, "file-vdev0", fdev);
+            auto pool = titanzfs::ZfsPool::createPool("filetank", vdev);
+            TEST_CHECK(pool != nullptr);
+
+            TEST_CHECK(pool->createDataset("filetank/prod") == titanzfs::Status::Success);
+            auto ds = pool->getDataset("filetank/prod");
+            TEST_CHECK(ds->createDirectory("etc", pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(ds->createDirectory("etc/zfs", pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(ds->writeFile("etc/zfs/note.txt", snapText.data(), snapText.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(ds->writeFile("etc/zfs/payload.bin", bigFile.data(), bigFile.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(ds->writeFile("etc/zfs/ephemeral.tmp", "bye", 3, pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+
+            TEST_CHECK(ds->createSnapshot("snap_disk", pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(ds->writeFile("etc/zfs/note.txt", liveText.data(), liveText.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(ds->writeFile("etc/zfs/payload.bin", bigFileV2.data(), bigFileV2.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(ds->removeFile("etc/zfs/ephemeral.tmp") == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+            savedTxg = pool->getCurrentTxg();
+            // FileBlockDevice & ZfsPool completely closed and destroyed here!
+        }
+
+        // Reopen raw file in a brand-new FileBlockDevice & cold-import via openPool/importPoolFromDevices
+        {
+            auto fdevCold = std::make_shared<titanzfs::FileBlockDevice>("file0-cold", imgPath, 4096, 0);
+            TEST_CHECK(fdevCold->isOnline());
+            TEST_CHECK(fdevCold->getTotalBytes() == 16ULL * 1024 * 1024);
+
+            titanzfs::Status st = titanzfs::Status::DeviceError;
+            auto coldPool = titanzfs::ZfsPool::importPoolFromDevices({ fdevCold }, &st);
+            TEST_CHECK(st == titanzfs::Status::Success && coldPool != nullptr);
+            TEST_CHECK(coldPool->getName() == "filetank");
+            TEST_CHECK(coldPool->getCurrentTxg() == savedTxg);
+
+            auto ds = coldPool->getDataset("filetank/prod");
+            TEST_CHECK(ds != nullptr);
+            TEST_CHECK(ds->isDirectory("etc") && ds->isDirectory("etc/zfs"));
+            TEST_CHECK(!ds->fileExists("etc/zfs/ephemeral.tmp"));
+
+            std::vector<uint8_t> out;
+            TEST_CHECK(ds->readFile("etc/zfs/note.txt", out) == titanzfs::Status::Success);
+            TEST_CHECK(std::string(out.begin(), out.end()) == liveText);
+            TEST_CHECK(ds->readFile("etc/zfs/payload.bin", out) == titanzfs::Status::Success);
+            TEST_CHECK(out == bigFileV2);
+
+            TEST_CHECK(ds->readSnapshotFile("snap_disk", "etc/zfs/note.txt", out) == titanzfs::Status::Success);
+            TEST_CHECK(std::string(out.begin(), out.end()) == snapText);
+            TEST_CHECK(ds->readSnapshotFile("snap_disk", "etc/zfs/payload.bin", out) == titanzfs::Status::Success);
+            TEST_CHECK(out == bigFile);
+            TEST_CHECK(ds->snapshotFileExists("snap_disk", "etc/zfs/ephemeral.tmp"));
+
+            uint64_t scrubbed = 0, repaired = 0, detected = 0;
+            TEST_CHECK(coldPool->scrubPool(scrubbed, repaired, detected) == titanzfs::Status::Success);
+            TEST_CHECK(scrubbed > 0 && repaired == 0 && detected == 0);
+        }
+
+        std::error_code ec;
+        std::filesystem::remove(imgPath, ec);
+    }
+    std::cout << "PASSED\n";
+
+    // ------------------------------------------------------------------------
+    // Test 20: Multi-Session Persistence Across 3 Cold Imports with Advancing TXGs
+    // ------------------------------------------------------------------------
+    std::cout << "[TEST 20] Multi-Session Persistence Across 3 Cold Imports (Advancing TXGs)... ";
+    {
+        auto dev = std::make_shared<titanzfs::MemoryBlockDevice>("MultiSessDev", 4096, 4096); // 16 MiB
+        uint64_t txg1 = 0, txg2 = 0, txg3 = 0, txg4 = 0;
+
+        // Session 1: Initial creation
+        {
+            auto pool = titanzfs::ZfsPool::createPool("sesspool", std::make_shared<titanzfs::DiskVdev>(0x2001, "s0", dev));
+            TEST_CHECK(pool->createDataset("sesspool/ds1") == titanzfs::Status::Success);
+            auto ds1 = pool->getDataset("sesspool/ds1");
+            TEST_CHECK(ds1->writeFile("gen.txt", "session-1", 9, pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+            txg1 = pool->getCurrentTxg();
+            TEST_CHECK(txg1 >= 2);
+        }
+
+        // Cold Import #1 -> Session 2 mutations
+        {
+            auto pool = titanzfs::ZfsPool::importPoolFromDevices({ dev });
+            TEST_CHECK(pool != nullptr && pool->getCurrentTxg() == txg1);
+            auto ds1 = pool->getDataset("sesspool/ds1");
+            TEST_CHECK(ds1 != nullptr);
+            std::vector<uint8_t> d;
+            TEST_CHECK(ds1->readFile("gen.txt", d) == titanzfs::Status::Success);
+            TEST_CHECK(std::string(d.begin(), d.end()) == "session-1");
+
+            TEST_CHECK(ds1->createSnapshot("s1", pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(ds1->writeFile("gen.txt", "session-2", 9, pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->createDataset("sesspool/ds2") == titanzfs::Status::Success);
+            auto ds2 = pool->getDataset("sesspool/ds2");
+            std::vector<uint8_t> data70k(70 * 1024, 0x33);
+            TEST_CHECK(ds2->writeFile("chunk.dat", data70k.data(), data70k.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+            txg2 = pool->getCurrentTxg();
+            TEST_CHECK(txg2 > txg1);
+        }
+
+        // Cold Import #2 -> Session 3 mutations
+        {
+            auto pool = titanzfs::ZfsPool::importPoolFromDevices({ dev });
+            TEST_CHECK(pool != nullptr && pool->getCurrentTxg() == txg2);
+            auto ds1 = pool->getDataset("sesspool/ds1");
+            TEST_CHECK(ds1 != nullptr);
+            TEST_CHECK(ds1->createSnapshot("s2", pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(ds1->writeFile("gen.txt", "session-3-final", 15, pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+            txg3 = pool->getCurrentTxg();
+            TEST_CHECK(txg3 > txg2);
+        }
+
+        // Cold Import #3 -> Verify complete history & allocate more on TXG 4
+        {
+            auto pool = titanzfs::ZfsPool::importPoolFromDevices({ dev });
+            TEST_CHECK(pool != nullptr && pool->getCurrentTxg() == txg3);
+            auto ds1 = pool->getDataset("sesspool/ds1");
+            auto ds2 = pool->getDataset("sesspool/ds2");
+            TEST_CHECK(ds1 != nullptr && ds2 != nullptr);
+
+            std::vector<uint8_t> d;
+            TEST_CHECK(ds1->readFile("gen.txt", d) == titanzfs::Status::Success);
+            TEST_CHECK(std::string(d.begin(), d.end()) == "session-3-final");
+            TEST_CHECK(ds1->readSnapshotFile("s1", "gen.txt", d) == titanzfs::Status::Success);
+            TEST_CHECK(std::string(d.begin(), d.end()) == "session-1");
+            TEST_CHECK(ds1->readSnapshotFile("s2", "gen.txt", d) == titanzfs::Status::Success);
+            TEST_CHECK(std::string(d.begin(), d.end()) == "session-2");
+            TEST_CHECK(ds2->readFile("chunk.dat", d) == titanzfs::Status::Success);
+            TEST_CHECK(d.size() == 70 * 1024 && d[0] == 0x33 && d.back() == 0x33);
+
+            // Commit one more TXG to verify allocator stays healthy across cold imports
+            TEST_CHECK(ds1->writeFile("post_import.txt", "ok", 2, pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+            txg4 = pool->getCurrentTxg();
+            TEST_CHECK(txg4 == txg3 + 1);
+
+            uint64_t scrubbed = 0, repaired = 0, detected = 0;
+            TEST_CHECK(pool->scrubPool(scrubbed, repaired, detected) == titanzfs::Status::Success);
+            TEST_CHECK(detected == 0 && repaired == 0 && scrubbed > 0);
+        }
+    }
+    std::cout << "PASSED\n";
+
+    // ------------------------------------------------------------------------
+    // Test 21: Real Raw-Disk Bit-Rot Detection on Single-Disk Pool via scrubPool()
+    // ------------------------------------------------------------------------
+    std::cout << "[TEST 21] Raw-Disk Bit-Rot Detection on Single-Disk Pool (Data & Indirect)... ";
+    {
+        auto dev = std::make_shared<titanzfs::MemoryBlockDevice>("RotSingleDev", 4096, 4096); // 16 MiB
+        std::vector<uint8_t> bigPayload(80 * 1024); // 5x 16 KiB blocks -> L1 indirect + L0 data
+        for (size_t i = 0; i < bigPayload.size(); ++i) bigPayload[i] = static_cast<uint8_t>((i * 53 + 11) & 0xFF);
+
+        uint64_t dataBlockOffset = 0;
+        uint64_t indBlockOffset = 0;
+
+        {
+            auto vdev = std::make_shared<titanzfs::DiskVdev>(0x2101, "single0", dev);
+            auto pool = titanzfs::ZfsPool::createPool("rotpool", vdev);
+            TEST_CHECK(pool->createDataset("rotpool/data") == titanzfs::Status::Success);
+            auto ds = pool->getDataset("rotpool/data");
+            ds->setCompressionEnabled(false); // Store raw blocks for deterministic offset inspection
+            TEST_CHECK(ds->writeFile("critical.bin", bigPayload.data(), bigPayload.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+
+            std::vector<titanzfs::BlockPointer> dataBps, indBps;
+            TEST_CHECK(ds->getFileBlockPointers("critical.bin", dataBps, &indBps) == titanzfs::Status::Success);
+            TEST_CHECK(dataBps.size() == 5 && indBps.size() == 1);
+            dataBlockOffset = dataBps[2].dva[0].offset;
+            indBlockOffset = indBps[0].dva[0].offset;
+
+            // Baseline scrub is 100% clean
+            uint64_t scrubbed = 0, repaired = 0, detected = 0;
+            TEST_CHECK(pool->scrubPool(scrubbed, repaired, detected) == titanzfs::Status::Success);
+            TEST_CHECK(detected == 0 && repaired == 0);
+
+            // Inject raw bit-rot directly into L0 data block #2 on the backing IBlockDevice!
+            dev->corruptByte(dataBlockOffset + 512, 0x80);
+
+            // Direct readFile() must catch the Fletcher-4 mismatch!
+            std::vector<uint8_t> rd;
+            TEST_CHECK(ds->readFile("critical.bin", rd) == titanzfs::Status::DataChecksumError);
+
+            // scrubPool() must detect the corrupted L0 data block!
+            TEST_CHECK(pool->scrubPool(scrubbed, repaired, detected) == titanzfs::Status::DataChecksumError);
+            TEST_CHECK(detected >= 1 && repaired == 0);
+        }
+
+        // Cold-importing a pool with an isolated corrupted data block must still succeed so scrubPool() can report it!
+        {
+            auto coldPool = titanzfs::ZfsPool::importPoolFromDevices({ dev });
+            TEST_CHECK(coldPool != nullptr);
+            uint64_t scrubbed = 0, repaired = 0, detected = 0;
+            TEST_CHECK(coldPool->scrubPool(scrubbed, repaired, detected) == titanzfs::Status::DataChecksumError);
+            TEST_CHECK(detected >= 1);
+
+            // Also corrupt the L1 indirect metadata block and confirm scrubPool() flags it too
+            dev->corruptByte(indBlockOffset + 16, 0x01);
+            TEST_CHECK(coldPool->scrubPool(scrubbed, repaired, detected) == titanzfs::Status::DataChecksumError);
+            TEST_CHECK(detected >= 1);
+        }
+    }
+    std::cout << "PASSED\n";
+
+    // ------------------------------------------------------------------------
+    // Test 22: Real 2-Disk Mirror Self-Healing (Read Failover + Scrub Repair + 0-Error Re-Scrub)
+    // ------------------------------------------------------------------------
+    std::cout << "[TEST 22] 2-Disk Mirror Bit-Rot Read Failover & Scrub Self-Healing... ";
+    {
+        auto disk0 = std::make_shared<titanzfs::MemoryBlockDevice>("MirDisk0", 4096, 4096); // 16 MiB
+        auto disk1 = std::make_shared<titanzfs::MemoryBlockDevice>("MirDisk1", 4096, 4096); // 16 MiB
+
+        std::vector<uint8_t> alphaData(80 * 1024); // 80 KiB multi-block (L1 indirect + 5x L0)
+        for (size_t i = 0; i < alphaData.size(); ++i) alphaData[i] = static_cast<uint8_t>((i * 19 + 5) & 0xFF);
+
+        std::vector<uint8_t> betaData(24 * 1024); // 24 KiB (2x direct L0)
+        for (size_t i = 0; i < betaData.size(); ++i) betaData[i] = static_cast<uint8_t>((i * 41 + 9) & 0xFF);
+
+        uint64_t alphaBlk0Off = 0;
+        uint64_t alphaBlk3Off = 0;
+        uint64_t alphaIndOff = 0;
+        uint64_t betaBlk0Off = 0;
+
+        {
+            auto v0 = std::make_shared<titanzfs::DiskVdev>(0x2201, "disk0", disk0);
+            auto v1 = std::make_shared<titanzfs::DiskVdev>(0x2202, "disk1", disk1);
+            auto mirror = std::make_shared<titanzfs::MirrorVdev>(0x2200, "mirror-0");
+            mirror->addChild(v0);
+            mirror->addChild(v1);
+
+            auto pool = titanzfs::ZfsPool::createPool("mirtank", mirror);
+            TEST_CHECK(pool->createDataset("mirtank/vault") == titanzfs::Status::Success);
+            auto ds = pool->getDataset("mirtank/vault");
+            ds->setCompressionEnabled(false);
+            TEST_CHECK(ds->writeFile("alpha.bin", alphaData.data(), alphaData.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(ds->writeFile("beta.bin", betaData.data(), betaData.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+            TEST_CHECK(ds->createSnapshot("golden", pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+
+            std::vector<titanzfs::BlockPointer> aDataBps, aIndBps, bDataBps;
+            TEST_CHECK(ds->getFileBlockPointers("alpha.bin", aDataBps, &aIndBps) == titanzfs::Status::Success);
+            TEST_CHECK(ds->getFileBlockPointers("beta.bin", bDataBps, nullptr) == titanzfs::Status::Success);
+            TEST_CHECK(aDataBps.size() == 5 && aIndBps.size() == 1 && bDataBps.size() == 2);
+
+            alphaBlk0Off = aDataBps[0].dva[0].offset;
+            alphaBlk3Off = aDataBps[3].dva[0].offset;
+            alphaIndOff  = aIndBps[0].dva[0].offset;
+            betaBlk0Off  = bDataBps[0].dva[0].offset;
+        }
+
+        // Corrupt raw bytes on disk 0 across data blocks, L1 indirect block, AND Vdev Label L0!
+        disk0->corruptByte(alphaBlk0Off + 77, 0xFF);
+        disk0->corruptByte(alphaBlk3Off + 300, 0xAA);
+        disk0->corruptByte(alphaIndOff  + 40, 0x55);
+        disk0->corruptByte(betaBlk0Off  + 1024, 0x0F);
+        disk0->corruptByte(titanzfs::VDEV_PHYS_OFFSET + 32, 0xCC); // Corrupt L0 vdev_phys NVList on disk 0!
+
+        // Cold-import the 2-disk Mirror pool from {disk0, disk1}
+        titanzfs::Status impSt = titanzfs::Status::DeviceError;
+        auto coldMirrorPool = titanzfs::ZfsPool::importPoolFromDevices({ disk0, disk1 }, &impSt);
+        TEST_CHECK(impSt == titanzfs::Status::Success && coldMirrorPool != nullptr);
+        TEST_CHECK(coldMirrorPool->getName() == "mirtank");
+
+        auto coldDs = coldMirrorPool->getDataset("mirtank/vault");
+        TEST_CHECK(coldDs != nullptr);
+
+        // 1. Reading corrupted files transparently returns 100% uncorrupted bytes via healthy disk 1!
+        std::vector<uint8_t> readAlpha, readBeta;
+        TEST_CHECK(coldDs->readFile("alpha.bin", readAlpha) == titanzfs::Status::Success);
+        TEST_CHECK(readAlpha == alphaData);
+        TEST_CHECK(coldDs->readFile("beta.bin", readBeta) == titanzfs::Status::Success);
+        TEST_CHECK(readBeta == betaData);
+
+        // Re-corrupt betaBlk0Off on disk 0 (in case round-robin read already healed it) so scrubPool MUST repair it!
+        disk0->corruptByte(betaBlk0Off + 2048, 0xF0);
+
+        // 2. First scrubPool() detects corruption on disk 0 and self-heals disk 0 from disk 1!
+        uint64_t scrubbed1 = 0, repaired1 = 0, detected1 = 0;
+        TEST_CHECK(coldMirrorPool->scrubPool(scrubbed1, repaired1, detected1) == titanzfs::Status::Success);
+        TEST_CHECK(scrubbed1 > 0);
+        TEST_CHECK(detected1 == 0);
+        TEST_CHECK(repaired1 >= 2); // At least L0 label + betaBlk0 (and any unhealed alpha blocks)!
+
+        // 3. Verify disk 0 raw bytes now match disk 1 at every corrupted sector!
+        auto verifySectorMatch = [&](uint64_t off) {
+            std::vector<uint8_t> b0(4096), b1(4096);
+            TEST_CHECK(disk0->readRawBytes(off, b0));
+            TEST_CHECK(disk1->readRawBytes(off, b1));
+            TEST_CHECK(b0 == b1);
+        };
+        verifySectorMatch(alphaBlk0Off);
+        verifySectorMatch(alphaBlk3Off);
+        verifySectorMatch(alphaIndOff);
+        verifySectorMatch(betaBlk0Off);
+
+        // 4. Second scrubPool() reports 0 errors detected and 0 errors repaired!
+        uint64_t scrubbed2 = 0, repaired2 = 0, detected2 = 0;
+        TEST_CHECK(coldMirrorPool->scrubPool(scrubbed2, repaired2, detected2) == titanzfs::Status::Success);
+        TEST_CHECK(scrubbed2 == scrubbed1);
+        TEST_CHECK(repaired2 == 0);
+        TEST_CHECK(detected2 == 0);
+
+        // 5. Cold-import from ONLY the healed disk 0 alone (without disk 1!) and verify 100% clean scrub & reads!
+        {
+            auto soloDisk0Vdev = std::make_shared<titanzfs::DiskVdev>(0x2201, "healed-disk0", disk0);
+            titanzfs::Status soloSt = titanzfs::Status::DeviceError;
+            auto soloPool = titanzfs::ZfsPool::importPool(soloDisk0Vdev, &soloSt);
+            TEST_CHECK(soloSt == titanzfs::Status::Success && soloPool != nullptr);
+            auto soloDs = soloPool->getDataset("mirtank/vault");
+            TEST_CHECK(soloDs != nullptr);
+            std::vector<uint8_t> soloAlpha, soloBeta, soloSnap;
+            TEST_CHECK(soloDs->readFile("alpha.bin", soloAlpha) == titanzfs::Status::Success && soloAlpha == alphaData);
+            TEST_CHECK(soloDs->readFile("beta.bin", soloBeta) == titanzfs::Status::Success && soloBeta == betaData);
+            TEST_CHECK(soloDs->readSnapshotFile("golden", "alpha.bin", soloSnap) == titanzfs::Status::Success && soloSnap == alphaData);
+
+            uint64_t sSolo = 0, rSolo = 0, dSolo = 0;
+            TEST_CHECK(soloPool->scrubPool(sSolo, rSolo, dSolo) == titanzfs::Status::Success);
+            TEST_CHECK(rSolo == 0 && dSolo == 0);
+        }
+    }
+    std::cout << "PASSED\n";
+
+    // ------------------------------------------------------------------------
+    // Test 23: File-Backed 2-Disk Mirror Self-Healing & Degraded RAID-Z1 Cold Import
+    // ------------------------------------------------------------------------
+    std::cout << "[TEST 23] FileBlockDevice 2-Disk Mirror Self-Healing & RAID-Z1 Cold Import... ";
+    {
+        // Part A: 2-disk Mirror self-healing across real FileBlockDevice raw image files
+        const std::string mImg0 = "titanzfs_mirror_heal_0.img";
+        const std::string mImg1 = "titanzfs_mirror_heal_1.img";
+        {
+            std::error_code ec;
+            std::filesystem::remove(mImg0, ec);
+            std::filesystem::remove(mImg1, ec);
+        }
+
+        std::vector<uint8_t> mirPayload(72 * 1024);
+        for (size_t i = 0; i < mirPayload.size(); ++i) mirPayload[i] = static_cast<uint8_t>((i * 67 + 13) & 0xFF);
+        uint64_t targetBlkOff = 0;
+
+        {
+            auto f0 = std::make_shared<titanzfs::FileBlockDevice>("mf0", mImg0, 4096, 8ULL * 1024 * 1024);
+            auto f1 = std::make_shared<titanzfs::FileBlockDevice>("mf1", mImg1, 4096, 8ULL * 1024 * 1024);
+            auto mir = std::make_shared<titanzfs::MirrorVdev>(0x2300, "mirror-0");
+            mir->addChild(std::make_shared<titanzfs::DiskVdev>(0x2301, mImg0, f0));
+            mir->addChild(std::make_shared<titanzfs::DiskVdev>(0x2302, mImg1, f1));
+
+            auto pool = titanzfs::ZfsPool::createPool("fmirtank", mir);
+            TEST_CHECK(pool->createDataset("fmirtank/data") == titanzfs::Status::Success);
+            auto ds = pool->getDataset("fmirtank/data");
+            ds->setCompressionEnabled(false);
+            TEST_CHECK(ds->writeFile("mirror_file.bin", mirPayload.data(), mirPayload.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+
+            std::vector<titanzfs::BlockPointer> bps;
+            TEST_CHECK(ds->getFileBlockPointers("mirror_file.bin", bps, nullptr) == titanzfs::Status::Success);
+            TEST_CHECK(bps.size() >= 5);
+            targetBlkOff = bps[1].dva[0].offset;
+        }
+
+        // Reopen files fresh, inject raw bit-rot into file 0, cold-import, read via file 1, scrub & heal file 0!
+        {
+            auto f0 = std::make_shared<titanzfs::FileBlockDevice>("mf0-cold", mImg0, 4096, 0);
+            auto f1 = std::make_shared<titanzfs::FileBlockDevice>("mf1-cold", mImg1, 4096, 0);
+            TEST_CHECK(f0->corruptByte(targetBlkOff + 100, 0xFF) == titanzfs::Status::Success);
+
+            auto coldPool = titanzfs::ZfsPool::importPoolFromDevices({ f0, f1 });
+            TEST_CHECK(coldPool != nullptr && coldPool->getName() == "fmirtank");
+            auto ds = coldPool->getDataset("fmirtank/data");
+            TEST_CHECK(ds != nullptr);
+
+            std::vector<uint8_t> out;
+            TEST_CHECK(ds->readFile("mirror_file.bin", out) == titanzfs::Status::Success);
+            TEST_CHECK(out == mirPayload);
+
+            // Re-corrupt a byte on disk 0 and verify scrubPool repairs it and second scrub reports 0 errors
+            TEST_CHECK(f0->corruptByte(targetBlkOff + 200, 0xAA) == titanzfs::Status::Success);
+            uint64_t s1 = 0, r1 = 0, d1 = 0;
+            TEST_CHECK(coldPool->scrubPool(s1, r1, d1) == titanzfs::Status::Success);
+            TEST_CHECK(r1 >= 1 && d1 == 0);
+
+            uint64_t s2 = 0, r2 = 0, d2 = 0;
+            TEST_CHECK(coldPool->scrubPool(s2, r2, d2) == titanzfs::Status::Success);
+            TEST_CHECK(r2 == 0 && d2 == 0);
+        }
+
+        {
+            std::error_code ec;
+            std::filesystem::remove(mImg0, ec);
+            std::filesystem::remove(mImg1, ec);
+        }
+
+        // Part B: 3-disk RAID-Z1 persistent cold import & degraded 1-disk-offline read
+        auto r0 = std::make_shared<titanzfs::MemoryBlockDevice>("RZCold0", 1024, 4096); // 4 MiB each -> 8 MiB usable
+        auto r1 = std::make_shared<titanzfs::MemoryBlockDevice>("RZCold1", 1024, 4096);
+        auto r2 = std::make_shared<titanzfs::MemoryBlockDevice>("RZCold2", 1024, 4096);
+        const std::string rzText = "RAID-Z1 Persistent Cold-Imported Parity-Protected Payload!";
+        {
+            auto rz = std::make_shared<titanzfs::Raidz1Vdev>(0x2310, "raidz1-0");
+            rz->addChild(std::make_shared<titanzfs::DiskVdev>(0x2311, "r0", r0));
+            rz->addChild(std::make_shared<titanzfs::DiskVdev>(0x2312, "r1", r1));
+            rz->addChild(std::make_shared<titanzfs::DiskVdev>(0x2313, "r2", r2));
+            auto pool = titanzfs::ZfsPool::createPool("rztank", rz);
+            TEST_CHECK(pool->createDataset("rztank/store") == titanzfs::Status::Success);
+            auto ds = pool->getDataset("rztank/store");
+            TEST_CHECK(ds->writeFile("parity.txt", rzText.data(), rzText.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+        }
+        {
+            auto rzCold = std::make_shared<titanzfs::Raidz1Vdev>(0x2310, "raidz1-cold");
+            rzCold->addChild(std::make_shared<titanzfs::DiskVdev>(0x2311, "r0", r0));
+            rzCold->addChild(std::make_shared<titanzfs::DiskVdev>(0x2312, "r1", r1));
+            rzCold->addChild(std::make_shared<titanzfs::DiskVdev>(0x2313, "r2", r2));
+
+            // Take disk 1 completely offline BEFORE cold import!
+            r1->setOnline(false);
+            TEST_CHECK(rzCold->getState() == titanzfs::VdevState::Degraded);
+
+            auto coldPool = titanzfs::ZfsPool::importPool(rzCold);
+            TEST_CHECK(coldPool != nullptr && coldPool->getName() == "rztank");
+            auto ds = coldPool->getDataset("rztank/store");
+            TEST_CHECK(ds != nullptr);
+            std::vector<uint8_t> out;
+            TEST_CHECK(ds->readFile("parity.txt", out) == titanzfs::Status::Success);
+            TEST_CHECK(std::string(out.begin(), out.end()) == rzText);
+        }
+    }
+    std::cout << "PASSED\n";
+
     std::cout << "\n------------------------------------------------------------------------\n";
     std::cout << "All TitanZFS standalone production unit tests passed successfully!\n";
     std::cout << "------------------------------------------------------------------------\n";

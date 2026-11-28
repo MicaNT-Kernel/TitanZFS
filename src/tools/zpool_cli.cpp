@@ -15,6 +15,7 @@ int main(int argc, char* argv[]) {
         std::cout << "  status [-v] [pool]       Show pool status, VDEV topology, and error statistics\n";
         std::cout << "  list [pool]              List storage pool summaries, capacities, and health\n";
         std::cout << "  create <pool> [type] ... Create a new storage pool (raidz1, mirror, stripe)\n";
+        std::cout << "  import <device ...>      Cold-import an existing ZFS pool directly from disk\n";
         std::cout << "  scrub <pool>             Initiate background bit-rot checksum scrub and repair\n";
         std::cout << "  clear <pool>             Clear device error counters and transient fault latches\n";
         std::cout << "  destroy <pool>           Destroy an existing storage pool\n";
@@ -119,12 +120,42 @@ int main(int argc, char* argv[]) {
         if (st == titanzfs::Status::Success) {
             sys.saveCache();
             std::cout << "Successfully created pool '" << poolName << "' with " << vdevType << " topology.\n";
-            std::cout << "Initial transaction group (TXG 2) committed and metaslabs initialized.\n";
+            std::cout << "Initial transaction group (TXG " << newPool->getCurrentTxg() << ") committed and metaslabs initialized.\n";
             return 0;
         } else {
             std::cerr << "error: pool '" << poolName << "' could not be created\n";
             return 1;
         }
+    }
+
+    if (cmd == "import") {
+        if (argc < 3) {
+            std::cerr << "error: missing device path(s) to import\n";
+            std::cerr << "usage: zpool import <device ...>\n";
+            return 1;
+        }
+        std::vector<std::shared_ptr<titanzfs::IBlockDevice>> devs;
+        std::vector<std::string> devPaths;
+        for (int i = 2; i < argc; ++i) {
+            std::string p = argv[i];
+            devPaths.push_back(p);
+            devs.push_back(titanzfs::CreateWin32BlockDevice(p, p, 4096, 0));
+        }
+        titanzfs::Status st = titanzfs::Status::DataChecksumError;
+        auto imported = titanzfs::ZfsPool::importPoolFromDevices(devs, &st);
+        if (!imported || st != titanzfs::Status::Success) {
+            std::cerr << "cannot import pool: no valid ZFS labels/uberblocks found on specified device(s)\n";
+            return 1;
+        }
+        imported->setDevicePaths(devPaths);
+        if (!sys.getPool(imported->getName())) {
+            sys.registerPool(imported);
+            sys.saveCache();
+        }
+        std::cout << "Successfully imported pool '" << imported->getName()
+                  << "' (TXG " << imported->getCurrentTxg()
+                  << ", " << imported->getDatasets().size() << " dataset(s)).\n";
+        return 0;
     }
 
     if (cmd == "status") {

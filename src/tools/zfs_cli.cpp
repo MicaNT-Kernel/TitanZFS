@@ -108,6 +108,7 @@ int main(int argc, char* argv[]) {
         }
         titanzfs::Status st = p->createDataset(target);
         if (st == titanzfs::Status::Success) {
+            p->syncTransactionGroup();
             sys.saveCache();
             std::cout << "Created dataset '" << target << "'.\n";
             return 0;
@@ -147,6 +148,7 @@ int main(int argc, char* argv[]) {
 
         titanzfs::Status st = ds->createSnapshot(snapName, p->getCurrentTxg());
         if (st == titanzfs::Status::Success) {
+            p->syncTransactionGroup();
             sys.saveCache();
             std::cout << "Created instantaneous snapshot '" << target << "'.\n";
             return 0;
@@ -185,6 +187,7 @@ int main(int argc, char* argv[]) {
 
         titanzfs::Status st = ds->rollbackSnapshot(snapName);
         if (st == titanzfs::Status::Success) {
+            p->syncTransactionGroup();
             sys.saveCache();
             std::cout << "Rolled back dataset '" << dsName << "' to snapshot '@" << snapName << "'.\n";
             return 0;
@@ -272,6 +275,7 @@ int main(int argc, char* argv[]) {
         std::vector<uint8_t> streamData((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
         titanzfs::Status st = ds->receiveStream(streamData);
         if (st == titanzfs::Status::Success) {
+            p->syncTransactionGroup();
             sys.saveCache();
             std::cout << "Successfully received stream into dataset '" << target << "' ("
                       << ds->getFiles().size() << " files restored, Fletcher-4 verified).\n";
@@ -303,6 +307,7 @@ int main(int argc, char* argv[]) {
             if (!ds) return 1;
 
             if (ds->destroySnapshot(snapName) == titanzfs::Status::Success) {
+                p->syncTransactionGroup();
                 sys.saveCache();
                 std::cout << "Destroyed snapshot '" << target << "'.\n";
                 return 0;
