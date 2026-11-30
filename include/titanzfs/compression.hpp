@@ -41,9 +41,10 @@ public:
     // ------------------------------------------------------------------------
     static bool IsAllZero(std::span<const uint8_t> src) noexcept {
         const size_t u64Count = src.size() / sizeof(uint64_t);
-        const auto* u64Ptr = reinterpret_cast<const uint64_t*>(src.data());
         for (size_t i = 0; i < u64Count; ++i) {
-            if (u64Ptr[i] != 0) return false;
+            uint64_t word = 0;
+            std::memcpy(&word, src.data() + i * sizeof(uint64_t), sizeof(uint64_t));
+            if (word != 0) return false;
         }
         for (size_t i = u64Count * sizeof(uint64_t); i < src.size(); ++i) {
             if (src[i] != 0) return false;

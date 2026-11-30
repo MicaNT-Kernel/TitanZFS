@@ -478,9 +478,9 @@ private:
     uint64_t totalBlocks_{0};
     bool isOnline_{false};
     bool isPhysicalDrive_{false};
-    bool useBufferedFallback_{false};
 
 #ifdef _WIN32
+    bool useBufferedFallback_{false};
     HANDLE handle_{INVALID_HANDLE_VALUE};
 #else
     int fd_{-1};

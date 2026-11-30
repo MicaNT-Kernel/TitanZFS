@@ -554,7 +554,8 @@ public:
         if (hdr.fileCount > MAX_ZFS_STREAM_FILE_COUNT) return Status::InvalidParameter;
 
         std::span<const uint8_t> bodySpan(inStream.data() + sizeof(ZfsStreamHeader), inStream.size() - sizeof(ZfsStreamHeader));
-        if (!Fletcher4::Verify(bodySpan, hdr.streamChecksum)) {
+        Checksum256 expectedStreamCs = hdr.streamChecksum;
+        if (!Fletcher4::Verify(bodySpan, expectedStreamCs)) {
             return Status::DataChecksumError;
         }
 

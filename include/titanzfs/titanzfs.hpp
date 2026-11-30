@@ -152,7 +152,7 @@ public:
         return ofs.good();
     }
 
-    bool loadCache(const std::string& cachePath = "") {
+    bool loadCache(const std::string& cachePath = "", bool eagerReadFileData = true) {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         const std::string path = cachePath.empty() ? getDefaultCachePath() : cachePath;
         std::ifstream ifs(path, std::ios::binary);
@@ -224,7 +224,7 @@ public:
 
             // Prefer real cold-import from on-disk ZFS Vdev Labels + Uberblock + MOS if present
             Status importSt = Status::DataChecksumError;
-            auto pool = rootVdev ? ZfsPool::importPool(rootVdev, &importSt) : nullptr;
+            auto pool = rootVdev ? ZfsPool::importPool(rootVdev, &importSt, eagerReadFileData) : nullptr;
             const bool importedFromDisk = (pool != nullptr && importSt == Status::Success);
             if (!importedFromDisk) {
                 pool = std::make_shared<ZfsPool>(pname, rootVdev);

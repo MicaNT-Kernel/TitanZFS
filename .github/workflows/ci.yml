@@ -36,6 +36,7 @@ jobs:
       - name: Run Tests (Windows)
         if: runner.os == 'Windows'
         run: |
+          ctest --test-dir build --output-on-failure
           .\build\titanzfs_tests.exe
           .\build\zpool.exe status
           .\build\zfs.exe list
@@ -54,6 +55,132 @@ jobs:
       - name: Run Tests (Linux)
         if: runner.os == 'Linux'
         run: |
+          ctest --test-dir build --output-on-failure
           ./build/titanzfs_tests
           ./build/zpool status
           ./build/zfs list
+
+  asan-ubsan-mirror-selfheal:
+    name: ASan + UBSan & 2-Disk Mirror Bit-Rot Self-Heal (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13 ninja-build
+
+      - name: Configure & Build (ASan + UBSan)
+        run: |
+          cmake -B build-asan -G "Ninja" \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1 -Wall -Wextra" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan
+
+      - name: Run CTest under ASan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ctest --test-dir build-asan --output-on-failure
+
+      - name: Golden-Image 2-Disk Mirror CLI Round-Trip & Live Bit-Rot Scrub Self-Heal
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set -euo pipefail
+          WORKDIR=$(mktemp -d)
+          trap 'rm -rf "$WORKDIR"' EXIT
+          export TITANZFS_CACHE="$WORKDIR/zpool.cache"
+
+          echo "=== Step 1: Create 2-disk Mirror pool over real raw disk images under ASan+UBSan ==="
+          ./build-asan/zpool create mirrorpool mirror "$WORKDIR/disk0.img" "$WORKDIR/disk1.img"
+
+          echo "=== Step 2: Populate small & >64 KiB multi-block files ==="
+          printf 'TitanZFS 2-disk mirror golden payload!\n' > "$WORKDIR/small.txt"
+          WORKDIR_BIN="$WORKDIR/big.bin" python3 -c '
+          import os
+          with open(os.environ["WORKDIR_BIN"], "wb") as f:
+              f.write(bytes(((i * 97 + 23) & 0xFF) for i in range(81920 + 211)))
+          '
+          ./build-asan/zfs put mirrorpool/data hello.txt "$WORKDIR/small.txt"
+          ./build-asan/zfs put mirrorpool/data payload.bin "$WORKDIR/big.bin"
+
+          echo "=== Step 3: Cold export & cold import directly from disk labels/uberblocks ==="
+          ./build-asan/zpool export mirrorpool
+          test ! -f "$TITANZFS_CACHE"
+          ./build-asan/zpool import "$WORKDIR/disk0.img" "$WORKDIR/disk1.img"
+
+          echo "=== Step 4: Inspect exact L0 physical block offsets ==="
+          ./build-asan/zfs blockmap mirrorpool/data payload.bin | tee "$WORKDIR/blockmap.txt"
+          OFF0=$(awk '$1=="L0"{print $2; exit}' "$WORKDIR/blockmap.txt")
+          SZ0=$(awk '$1=="L0"{print $3; exit}' "$WORKDIR/blockmap.txt")
+          OFF1=$(awk '$1=="L0"{n++; if(n==2){print $2; exit}}' "$WORKDIR/blockmap.txt")
+          SZ1=$(awk '$1=="L0"{n++; if(n==2){print $3; exit}}' "$WORKDIR/blockmap.txt")
+          echo "Target L0 blocks: [$OFF0, len=$SZ0] and [$OFF1, len=$SZ1]"
+          test -n "$OFF0" && test -n "$OFF1"
+
+          echo "=== Step 5: Corrupt L0 block #0 on Disk 0 & verify transparent Disk 1 mirror failover ==="
+          D0="$WORKDIR/disk0.img" D1="$WORKDIR/disk1.img" OFF="$OFF0" SZ="$SZ0" python3 -c '
+          import os
+          off, sz = int(os.environ["OFF"]), int(os.environ["SZ"])
+          with open(os.environ["D0"], "r+b") as f0, open(os.environ["D1"], "rb") as f1:
+              f0.seek(off); b0 = f0.read(sz)
+              f1.seek(off); b1 = f1.read(sz)
+              assert b0 == b1, "Mirror legs diverged before fault injection!"
+              f0.seek(off + 128)
+              f0.write(bytes([b0[128] ^ 0xFF]))
+          '
+          ./build-asan/zfs cat mirrorpool/data payload.bin > "$WORKDIR/failover_big.bin"
+          cmp "$WORKDIR/big.bin" "$WORKDIR/failover_big.bin"
+
+          echo "=== Step 6: Corrupt untouched L0 block #1 on Disk 0 & verify zpool scrub heals in-place ==="
+          D0="$WORKDIR/disk0.img" D1="$WORKDIR/disk1.img" OFF="$OFF1" SZ="$SZ1" python3 -c '
+          import os
+          off, sz = int(os.environ["OFF"]), int(os.environ["SZ"])
+          with open(os.environ["D0"], "r+b") as f0, open(os.environ["D1"], "rb") as f1:
+              f0.seek(off); b0 = f0.read(sz)
+              f1.seek(off); b1 = f1.read(sz)
+              assert b0 == b1, "Block #1 mirror legs diverged before fault injection!"
+              f0.seek(off + 256)
+              f0.write(bytes([b0[256] ^ 0xAA]))
+          '
+          # Confirm Disk 0 and Disk 1 genuinely differ at OFF1 before scrub
+          D0="$WORKDIR/disk0.img" D1="$WORKDIR/disk1.img" OFF="$OFF1" SZ="$SZ1" python3 -c '
+          import os
+          off, sz = int(os.environ["OFF"]), int(os.environ["SZ"])
+          with open(os.environ["D0"], "rb") as f0, open(os.environ["D1"], "rb") as f1:
+              f0.seek(off); b0 = f0.read(sz)
+              f1.seek(off); b1 = f1.read(sz)
+              assert b0 != b1, "Expected Disk 0 to be corrupted prior to scrub!"
+          '
+
+          ./build-asan/zpool scrub mirrorpool | tee "$WORKDIR/scrub1.txt"
+          grep -Eq "[1-9][0-9]* errors repaired, 0 uncorrectable" "$WORKDIR/scrub1.txt"
+
+          echo "=== Step 7: Verify Disk 0 healed bit-for-bit in-place on disk & second scrub reports 0 errors ==="
+          D0="$WORKDIR/disk0.img" D1="$WORKDIR/disk1.img" OFF0="$OFF0" SZ0="$SZ0" OFF1="$OFF1" SZ1="$SZ1" python3 -c '
+          import os
+          for o_key, s_key in [("OFF0", "SZ0"), ("OFF1", "SZ1")]:
+              off, sz = int(os.environ[o_key]), int(os.environ[s_key])
+              with open(os.environ["D0"], "rb") as f0, open(os.environ["D1"], "rb") as f1:
+                  f0.seek(off); b0 = f0.read(sz)
+                  f1.seek(off); b1 = f1.read(sz)
+                  assert b0 == b1, f"Disk 0 not healed bit-for-bit at offset {off}!"
+          '
+
+          ./build-asan/zpool scrub mirrorpool | tee "$WORKDIR/scrub2.txt"
+          grep -q "0 errors repaired, 0 uncorrectable" "$WORKDIR/scrub2.txt"
+
+          ./build-asan/zfs cat mirrorpool/data hello.txt > "$WORKDIR/out_small.txt"
+          cmp "$WORKDIR/small.txt" "$WORKDIR/out_small.txt"
+          ./build-asan/zfs cat mirrorpool/data payload.bin > "$WORKDIR/out_big.bin"
+          cmp "$WORKDIR/big.bin" "$WORKDIR/out_big.bin"
+          echo "[+] TitanZFS 2-disk Mirror bit-rot failover & in-place scrub self-heal 100% verified under ASan+UBSan!"

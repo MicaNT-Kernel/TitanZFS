@@ -539,7 +539,8 @@ private:
                     };
 
                     if (::write(clientFd, &respHdr, sizeof(respHdr)) > 0 && !respStr.empty()) {
-                        (void)::write(clientFd, respStr.data(), respStr.size());
+                        ssize_t writtenPayload = ::write(clientFd, respStr.data(), respStr.size());
+                        (void)writtenPayload;
                     }
                 }
             }

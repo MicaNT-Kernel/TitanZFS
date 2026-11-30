@@ -15,6 +15,9 @@ int main(int argc, char* argv[]) {
         std::cout << "Subcommands:\n";
         std::cout << "  list [-r] [dataset]      List datasets, sizes, mounts, and refer properties\n";
         std::cout << "  create <dataset>         Create a new ZFS hierarchical dataset\n";
+        std::cout << "  put <ds> <path> <file>   Write host file into dataset and commit TXG\n";
+        std::cout << "  cat <ds> <path>          Read Fletcher-4 verified file bytes from disk to stdout\n";
+        std::cout << "  blockmap <ds> <path>     Print on-disk L0 physical block offsets & sizes\n";
         std::cout << "  snapshot <dataset@snap>  Create an instantaneous O(1) Copy-on-Write snapshot\n";
         std::cout << "  rollback <dataset@snap>  Atomically revert dataset state to a specific snapshot\n";
         std::cout << "  send <dataset@snap> [f]  Serialize snapshot into compressed, Fletcher-4 stream\n";
@@ -59,7 +62,8 @@ int main(int argc, char* argv[]) {
     }
 
     auto& sys = titanzfs::TitanZfsSubsystem::Get();
-    sys.loadCache();
+    const bool eagerDataLoad = (cmd != "cat" && cmd != "blockmap");
+    sys.loadCache("", eagerDataLoad);
 
     if (cmd == "list") {
         if (sys.getPools().empty()) {
@@ -116,6 +120,120 @@ int main(int argc, char* argv[]) {
             std::cerr << "cannot create '" << target << "': dataset already exists\n";
             return 1;
         }
+    }
+
+    if (cmd == "put") {
+        if (argc < 5) {
+            std::cerr << "usage: zfs put <dataset> <path> <host_file>\n";
+            return 1;
+        }
+        const std::string dsName = argv[2];
+        const std::string filePath = argv[3];
+        const std::string hostFile = argv[4];
+        size_t slash = dsName.find('/');
+        std::string poolName = (slash != std::string::npos) ? dsName.substr(0, slash) : dsName;
+        auto p = sys.getPool(poolName);
+        if (!p) {
+            std::cerr << "cannot open '" << dsName << "': pool '" << poolName << "' not found\n";
+            return 1;
+        }
+        auto ds = p->getDataset(dsName);
+        if (!ds) {
+            std::cerr << "cannot open '" << dsName << "': dataset not found\n";
+            return 1;
+        }
+        std::ifstream ifs(hostFile, std::ios::binary);
+        if (!ifs) {
+            std::cerr << "cannot open host file '" << hostFile << "'\n";
+            return 1;
+        }
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        titanzfs::Status st = ds->writeFile(filePath, bytes.data(), bytes.size(), p->getCurrentTxg());
+        if (st != titanzfs::Status::Success) {
+            std::cerr << "cannot write '" << filePath << "' to '" << dsName << "'\n";
+            return 1;
+        }
+        st = p->syncTransactionGroup();
+        if (st != titanzfs::Status::Success) {
+            std::cerr << "failed to commit TXG for '" << dsName << "'\n";
+            return 1;
+        }
+        sys.saveCache();
+        std::cout << "Wrote " << bytes.size() << " bytes to '" << dsName << ":" << filePath
+                  << "' (TXG " << p->getCurrentTxg() << ").\n";
+        return 0;
+    }
+
+    if (cmd == "cat") {
+        if (argc < 4) {
+            std::cerr << "usage: zfs cat <dataset> <path>\n";
+            return 1;
+        }
+        const std::string dsName = argv[2];
+        const std::string filePath = argv[3];
+        size_t slash = dsName.find('/');
+        std::string poolName = (slash != std::string::npos) ? dsName.substr(0, slash) : dsName;
+        auto p = sys.getPool(poolName);
+        if (!p) {
+            std::cerr << "cannot open '" << dsName << "': pool not found\n";
+            return 1;
+        }
+        auto ds = p->getDataset(dsName);
+        if (!ds) {
+            std::cerr << "cannot open '" << dsName << "': dataset not found\n";
+            return 1;
+        }
+        std::vector<uint8_t> data;
+        titanzfs::Status st = ds->readFile(filePath, data);
+        if (st != titanzfs::Status::Success) {
+            std::cerr << "cannot read '" << filePath << "' from '" << dsName << "' (checksum or I/O error)\n";
+            return 1;
+        }
+        if (!data.empty()) {
+            std::cout.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        }
+        return std::cout.good() ? 0 : 1;
+    }
+
+    if (cmd == "blockmap") {
+        if (argc < 4) {
+            std::cerr << "usage: zfs blockmap <dataset> <path>\n";
+            return 1;
+        }
+        const std::string dsName = argv[2];
+        const std::string filePath = argv[3];
+        size_t slash = dsName.find('/');
+        std::string poolName = (slash != std::string::npos) ? dsName.substr(0, slash) : dsName;
+        auto p = sys.getPool(poolName);
+        if (!p) {
+            std::cerr << "cannot open '" << dsName << "': pool not found\n";
+            return 1;
+        }
+        auto ds = p->getDataset(dsName);
+        if (!ds) {
+            std::cerr << "cannot open '" << dsName << "': dataset not found\n";
+            return 1;
+        }
+        std::vector<titanzfs::BlockPointer> dataBps;
+        std::vector<titanzfs::BlockPointer> indBps;
+        titanzfs::Status st = ds->getFileBlockPointers(filePath, dataBps, &indBps);
+        if (st != titanzfs::Status::Success) {
+            std::cerr << "cannot inspect blockmap for '" << filePath << "'\n";
+            return 1;
+        }
+        for (const auto& bp : dataBps) {
+            if (!bp.isHole()) {
+                uint64_t physBytes = static_cast<uint64_t>(bp.dva[0].getAsize()) * titanzfs::ZFS_BLOCK_SIZE;
+                std::cout << "L0 " << bp.dva[0].offset << " " << physBytes << "\n";
+            }
+        }
+        for (const auto& bp : indBps) {
+            if (!bp.isHole()) {
+                uint64_t physBytes = static_cast<uint64_t>(bp.dva[0].getAsize()) * titanzfs::ZFS_BLOCK_SIZE;
+                std::cout << "L1 " << bp.dva[0].offset << " " << physBytes << "\n";
+            }
+        }
+        return 0;
     }
 
     if (cmd == "snapshot") {

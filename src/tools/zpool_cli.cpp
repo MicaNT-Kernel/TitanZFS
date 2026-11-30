@@ -15,6 +15,7 @@ int main(int argc, char* argv[]) {
         std::cout << "  status [-v] [pool]       Show pool status, VDEV topology, and error statistics\n";
         std::cout << "  list [pool]              List storage pool summaries, capacities, and health\n";
         std::cout << "  create <pool> [type] ... Create a new storage pool (raidz1, mirror, stripe)\n";
+        std::cout << "  export <pool>            Cleanly export a pool from cache without erasing disks\n";
         std::cout << "  import <device ...>      Cold-import an existing ZFS pool directly from disk\n";
         std::cout << "  scrub <pool>             Initiate background bit-rot checksum scrub and repair\n";
         std::cout << "  clear <pool>             Clear device error counters and transient fault latches\n";
@@ -43,7 +44,8 @@ int main(int argc, char* argv[]) {
     }
 
     auto& sys = titanzfs::TitanZfsSubsystem::Get();
-    sys.loadCache();
+    const bool eagerDataLoad = (cmd != "scrub" && cmd != "export");
+    sys.loadCache("", eagerDataLoad);
 
     if (cmd == "create") {
         if (argc < 3) {
@@ -126,6 +128,29 @@ int main(int argc, char* argv[]) {
             std::cerr << "error: pool '" << poolName << "' could not be created\n";
             return 1;
         }
+    }
+
+    if (cmd == "export") {
+        if (argc < 3) {
+            std::cerr << "error: missing pool name\n";
+            std::cerr << "usage: zpool export <pool>\n";
+            return 1;
+        }
+        auto pool = sys.getPool(argv[2]);
+        if (!pool) {
+            std::cerr << "cannot export '" << argv[2] << "': no such pool\n";
+            return 1;
+        }
+        if (auto root = pool->getRootVdev()) {
+            root->flush();
+        }
+        titanzfs::Status st = sys.destroyPool(argv[2]);
+        if (st == titanzfs::Status::Success) {
+            std::cout << "Successfully exported pool '" << argv[2] << "'.\n";
+            return 0;
+        }
+        std::cerr << "cannot export '" << argv[2] << "'\n";
+        return 1;
     }
 
     if (cmd == "import") {
@@ -242,10 +267,16 @@ int main(int argc, char* argv[]) {
             std::cerr << "cannot open '" << argv[2] << "': no such pool\n";
             return 1;
         }
-        uint64_t scrubbed = 0, repaired = 0;
-        pool->scrubPool(scrubbed, repaired);
-        std::cout << "Scrub completed on '" << argv[2] << "': " << scrubbed << " blocks verified, " << repaired << " errors repaired.\n";
-        return 0;
+        uint64_t scrubbed = 0, repaired = 0, detected = 0;
+        titanzfs::Status st = pool->scrubPool(scrubbed, repaired, detected);
+        if (auto root = pool->getRootVdev()) {
+            root->flush();
+        }
+        std::cout << "Scrub completed on '" << argv[2] << "': "
+                  << scrubbed << " blocks verified, "
+                  << repaired << " errors repaired, "
+                  << detected << " uncorrectable.\n";
+        return (st == titanzfs::Status::Success && detected == 0) ? 0 : 2;
     }
 
     if (cmd == "clear") {

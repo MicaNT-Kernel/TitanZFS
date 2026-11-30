@@ -170,7 +170,8 @@ public:
     }
 
     // Cold Import / Open / Mount purely from backing Vdev/IBlockDevice(s) with ZERO RAM state
-    static std::shared_ptr<ZfsPool> importPool(std::shared_ptr<IVdev> rootVdev, Status* outStatus = nullptr) {
+    static std::shared_ptr<ZfsPool> importPool(std::shared_ptr<IVdev> rootVdev, Status* outStatus = nullptr,
+                                               bool eagerReadFileData = true) {
         auto setSt = [&](Status s) { if (outStatus) *outStatus = s; };
         if (!rootVdev) {
             setSt(Status::NoSuchDevice);
@@ -322,7 +323,7 @@ public:
             pool->recordExtent(pool->prevLiveExtents_, mos.datasetDirBp);
 
             // Reconstruct all Datasets, Snapshots, Directories, Files & live extent map
-            if (pool->hydrateDatasets(dsDirBytes) != Status::Success) {
+            if (pool->hydrateDatasets(dsDirBytes, eagerReadFileData) != Status::Success) {
                 continue;
             }
 
@@ -1984,7 +1985,8 @@ private:
         return Status::Success;
     }
 
-    Status hydrateObjset(const BlockPointer& objsetBp, std::map<std::string, ZfsFile>& outFiles) {
+    Status hydrateObjset(const BlockPointer& objsetBp, std::map<std::string, ZfsFile>& outFiles,
+                         bool eagerReadFileData = true) {
         outFiles.clear();
         if (objsetBp.isHole()) return Status::Success;
 
@@ -2047,13 +2049,15 @@ private:
                 f.birthTxg = f.dnode.birthTxg;
                 f.modificationTxg = f.dnode.modTxg;
                 if (!f.isDirectory) {
-                    // Record live extents & hydrate ARC cache; tolerate isolated data block bit-rot
+                    // Record live extents & optionally hydrate ARC cache; tolerate isolated data block bit-rot
                     // so cold-imported pools can still be scrubbed and diagnosed!
                     if (recordDnodeLiveExtents(f.dnode, prevLiveExtents_) == Status::Success) {
-                        Status rdSt = readDnodeDataRaw(*rootVdev_, f.dnode, f.data);
-                        if (rdSt != Status::Success) {
-                            f.data.clear();
-                            f.dataCorrupted = true;
+                        if (eagerReadFileData) {
+                            Status rdSt = readDnodeDataRaw(*rootVdev_, f.dnode, f.data);
+                            if (rdSt != Status::Success) {
+                                f.data.clear();
+                                f.dataCorrupted = true;
+                            }
                         }
                     } else {
                         f.dataCorrupted = true;
@@ -2067,7 +2071,7 @@ private:
         return Status::Success;
     }
 
-    Status hydrateDatasets(const std::vector<uint8_t>& dsDirBytes) {
+    Status hydrateDatasets(const std::vector<uint8_t>& dsDirBytes, bool eagerReadFileData = true) {
         if (dsDirBytes.size() < sizeof(DatasetDirHeader)) return Status::DataChecksumError;
         DatasetDirHeader ddh{};
         std::memcpy(&ddh, dsDirBytes.data(), sizeof(ddh));
@@ -2099,7 +2103,7 @@ private:
             attachDatasetCallbacks(*ds);
 
             // Hydrate active dataset objset
-            Status st = hydrateObjset(ent.activeObjsetBp, ds->getFilesMutable());
+            Status st = hydrateObjset(ent.activeObjsetBp, ds->getFilesMutable(), eagerReadFileData);
             if (st != Status::Success) return st;
             ds->setActiveObjsetBp(ent.activeObjsetBp);
 
@@ -2129,7 +2133,7 @@ private:
                     scursor += sent.nameLen;
 
                     std::map<std::string, ZfsFile> snapFiles;
-                    st = hydrateObjset(sent.objsetBp, snapFiles);
+                    st = hydrateObjset(sent.objsetBp, snapFiles, eagerReadFileData);
                     if (st != Status::Success) return st;
 
                     ds->getSnapshotsMutable()[snapName] = std::move(snapFiles);
