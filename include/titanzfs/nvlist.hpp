@@ -120,7 +120,8 @@ public:
         if (buf[1] != NV_LITTLE_ENDIAN) return false;
 
         size_t cursor = 4;
-        return decodeBody(buf, cursor, out, 0);
+        size_t totalPairsBudget = 16384;
+        return decodeBody(buf, cursor, out, 0, totalPairsBudget);
     }
 
 private:
@@ -214,7 +215,8 @@ private:
         appendU32(out, 0);
     }
 
-    static bool decodeBody(std::span<const uint8_t> buf, size_t& cursor, NvList& out, uint32_t depth) {
+    static bool decodeBody(std::span<const uint8_t> buf, size_t& cursor, NvList& out, uint32_t depth,
+                           size_t& totalPairsBudget) {
         if (depth > NV_MAX_DEPTH) return false;
         uint32_t version = 0;
         uint32_t nvflag = 0;
@@ -231,54 +233,57 @@ private:
                 return true; // Clean terminator
             }
             if (++pairCount > NV_MAX_PAIRS) return false;
+            if (totalPairsBudget == 0) return false;
+            --totalPairsBudget;
             if (encodedSize < 20 || encodedSize > buf.size() - pairStart) return false;
             const size_t pairEnd = pairStart + encodedSize;
+            std::span<const uint8_t> pairBuf = buf.subspan(0, pairEnd);
 
             uint32_t nameLen = 0;
             uint32_t dataType = 0;
             uint32_t nelem = 0;
-            if (!readU32(buf, cursor, nameLen) ||
-                !readU32(buf, cursor, dataType) ||
-                !readU32(buf, cursor, nelem)) {
+            if (!readU32(pairBuf, cursor, nameLen) ||
+                !readU32(pairBuf, cursor, dataType) ||
+                !readU32(pairBuf, cursor, nelem)) {
                 return false;
             }
             if (nameLen > NV_MAX_STRING_LEN) return false;
             const size_t paddedNameLen = (static_cast<size_t>(nameLen) + 3ULL) & ~3ULL;
             if (paddedNameLen > pairEnd - cursor) return false;
 
-            std::string key(reinterpret_cast<const char*>(buf.data() + cursor), nameLen);
+            std::string key(reinterpret_cast<const char*>(pairBuf.data() + cursor), nameLen);
             cursor += paddedNameLen;
 
             switch (dataType) {
                 case NV_TYPE_UINT64: {
                     uint64_t val = 0;
-                    if (!readU64(buf, cursor, val)) return false;
+                    if (!readU64(pairBuf, cursor, val)) return false;
                     out.setUint64(key, val);
                     break;
                 }
                 case NV_TYPE_STRING: {
                     uint32_t strLen = 0;
-                    if (!readU32(buf, cursor, strLen) || strLen > NV_MAX_STRING_LEN) return false;
+                    if (!readU32(pairBuf, cursor, strLen) || strLen > NV_MAX_STRING_LEN) return false;
                     const size_t paddedStrLen = (static_cast<size_t>(strLen) + 3ULL) & ~3ULL;
                     if (paddedStrLen > pairEnd - cursor) return false;
-                    std::string val(reinterpret_cast<const char*>(buf.data() + cursor), strLen);
+                    std::string val(reinterpret_cast<const char*>(pairBuf.data() + cursor), strLen);
                     cursor += paddedStrLen;
                     out.setString(key, std::move(val));
                     break;
                 }
                 case NV_TYPE_NVLIST: {
                     NvList nested;
-                    if (!decodeBody(buf, cursor, nested, depth + 1)) return false;
+                    if (!decodeBody(pairBuf, cursor, nested, depth + 1, totalPairsBudget)) return false;
                     out.setNvList(key, std::move(nested));
                     break;
                 }
                 case NV_TYPE_NVLIST_ARRAY: {
                     if (nelem > NV_MAX_ARRAY_ELEMS) return false;
                     std::vector<NvList> arr;
-                    arr.reserve(nelem);
+                    arr.reserve(std::min<uint32_t>(nelem, 64u));
                     for (uint32_t i = 0; i < nelem; ++i) {
                         NvList elem;
-                        if (!decodeBody(buf, cursor, elem, depth + 1)) return false;
+                        if (!decodeBody(pairBuf, cursor, elem, depth + 1, totalPairsBudget)) return false;
                         arr.push_back(std::move(elem));
                     }
                     out.setNvListArray(key, std::move(arr));

@@ -465,8 +465,9 @@ int main() {
     std::cout << "[TEST 13] LZ4 Tiny Inputs (<12B) & Malformed Offsets... ";
     {
         for (size_t sz = 0; sz <= 16; ++sz) {
-            std::vector<uint8_t> raw(sz);
-            for (size_t i = 0; i < sz; ++i) raw[i] = static_cast<uint8_t>(0x30 + i);
+            std::vector<uint8_t> raw;
+            raw.reserve(sz);
+            for (size_t i = 0; i < sz; ++i) raw.push_back(static_cast<uint8_t>(0x30 + i));
             std::vector<uint8_t> comp;
             titanzfs::CompressionEngine::CompressLZ4(raw, comp);
             std::vector<uint8_t> decomp(sz, 0xFF);
@@ -1361,6 +1362,672 @@ int main() {
             std::vector<uint8_t> out;
             TEST_CHECK(ds->readFile("parity.txt", out) == titanzfs::Status::Success);
             TEST_CHECK(std::string(out.begin(), out.end()) == rzText);
+        }
+    }
+    std::cout << "PASSED\n";
+
+    // ------------------------------------------------------------------------
+    // Test 24: Wave-10 Multi-TXG CoW Merkle-Tree (L0/L1/L2) Overwrite/Truncate/
+    //          Delete & Free-Space Reclamation Stress (Fletcher-4 & SHA-256)
+    // ------------------------------------------------------------------------
+    std::cout << "[TEST 24] Wave-10 Multi-TXG CoW Merkle-Tree (L0/L1/L2) & Space-Map Reclamation... ";
+    {
+        // 1. Verify FIPS 180-4 SHA-256 test vectors ("abc" and "")
+        {
+            const std::string abc = "abc";
+            auto csAbc = titanzfs::Sha256::Compute(std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(abc.data()), abc.size()));
+            TEST_CHECK(csAbc.words[0] == 0xba7816bf8f01cfeaULL);
+            TEST_CHECK(csAbc.words[1] == 0x414140de5dae2223ULL);
+            TEST_CHECK(csAbc.words[2] == 0xb00361a396177a9cULL);
+            TEST_CHECK(csAbc.words[3] == 0xb410ff61f20015adULL);
+            TEST_CHECK(titanzfs::Sha256::Verify(std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(abc.data()), abc.size()), csAbc));
+
+            auto csEmpty = titanzfs::Sha256::Compute(std::span<const uint8_t>{});
+            TEST_CHECK(csEmpty.words[0] == 0xe3b0c44298fc1c14ULL);
+            TEST_CHECK(csEmpty.words[1] == 0x9afbf4c8996fb924ULL);
+            TEST_CHECK(csEmpty.words[2] == 0x27ae41e4649b934cULL);
+            TEST_CHECK(csEmpty.words[3] == 0xa495991b7852b855ULL);
+        }
+
+        auto makePattern = [](size_t len, uint32_t seed) {
+            std::vector<uint8_t> buf(len);
+            uint64_t x = static_cast<uint64_t>(seed) * 0x9E3779B97F4A7C15ULL ^ 0xA5A5A5A55A5A5A5AULL;
+            for (size_t i = 0; i < len; ++i) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                buf[i] = static_cast<uint8_t>(x & 0xFF);
+            }
+            return buf;
+        };
+
+        auto checkSpaceMapInvariant = [](const titanzfs::ZfsPool& pool) {
+            const uint64_t allocated = pool.getMetaslabGroup()->getTotalAllocatedBlocks();
+            const uint64_t live = pool.getLiveExtentBlockCount();
+            const uint64_t deferred = pool.getDeferredFreeBlockCount();
+            TEST_CHECK(allocated == live + deferred);
+        };
+
+        // 32 MiB device (8192 * 4 KiB blocks)
+        auto dev = std::make_shared<titanzfs::MemoryBlockDevice>("W10CoWDev", 8192, 4096);
+        uint64_t baselineAllocated = 0;
+        uint64_t baselineLive = 0;
+        uint64_t baselineDeferred = 0;
+        std::map<std::string, std::vector<uint8_t>> expectedFletcher;
+        std::map<std::string, std::vector<uint8_t>> expectedSha256;
+        std::vector<uint8_t> snapL2Expected;
+
+        {
+            auto vdev = std::make_shared<titanzfs::DiskVdev>(0x2401, "w10-cow", dev);
+            auto pool = titanzfs::ZfsPool::createPool("w10tank", vdev);
+            TEST_CHECK(pool != nullptr);
+            TEST_CHECK(pool->createDataset("w10tank/fletcher") == titanzfs::Status::Success);
+            TEST_CHECK(pool->createDataset("w10tank/sha256") == titanzfs::Status::Success);
+
+            auto dsF4 = pool->getDataset("w10tank/fletcher");
+            auto dsSha = pool->getDataset("w10tank/sha256");
+            TEST_CHECK(dsF4 != nullptr && dsSha != nullptr);
+            dsF4->setRecordSize(4096);
+            dsF4->setCompressionEnabled(false);
+            dsF4->setChecksumType(titanzfs::BP_CKSUM_FLETCHER4);
+            dsSha->setRecordSize(4096);
+            dsSha->setCompressionEnabled(false);
+            dsSha->setChecksumType(titanzfs::BP_CKSUM_SHA256);
+
+            // Sync 4 empty-dataset TXGs so steady-state CoW baseline stabilizes (MOS + SpaceMap + DatasetDir)
+            // Drain 6 TXGs: 2 TXGs reclaim deleted user L0/L1/L2 extents, and 2 more reclaim
+            // the temporarily expanded multi-block SpaceMapPhys that carried the large deferred-free list!
+            for (int t = 0; t < 6; ++t) {
+                TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+                checkSpaceMapInvariant(*pool);
+            }
+            baselineAllocated = pool->getMetaslabGroup()->getTotalAllocatedBlocks();
+            baselineLive = pool->getLiveExtentBlockCount();
+            baselineDeferred = pool->getDeferredFreeBlockCount();
+            TEST_CHECK(baselineAllocated > 0 && baselineAllocated == baselineLive + baselineDeferred);
+
+            // TXG A: Populate L0 (<=12 KiB), L1 (72-128 KiB), and L2 (>384 KiB = 104 blocks -> 4 L1 + 1 L2!)
+            const std::vector<std::pair<std::string, size_t>> initialSpecs = {
+                { "l0_small_0.bin",   4096 },
+                { "l0_small_1.bin",  11776 }, // 3 direct blocks -> nLevels == 1
+                { "l1_med_0.bin",    73728 }, // 18 blocks (>64 KiB) -> nLevels == 2
+                { "l1_med_1.bin",   135168 }, // 33 blocks (2 L1 indirect blocks) -> nLevels == 2
+                { "l1_med_2.bin",    81920 }, // 20 blocks -> nLevels == 2
+                { "l2_deep_0.bin",  425984 }, // 104 blocks (>384 KiB, 4 L1 + 1 L2!) -> nLevels == 3
+                { "l2_deep_1.bin",  401408 }  // 98 blocks (>384 KiB, 4 L1 + 1 L2!) -> nLevels == 3
+            };
+
+            uint32_t seed = 100;
+            for (const auto& [fname, fsz] : initialSpecs) {
+                auto pF4 = makePattern(fsz, seed++);
+                auto pSha = makePattern(fsz, seed++);
+                TEST_CHECK(dsF4->writeFile(fname, pF4.data(), pF4.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+                TEST_CHECK(dsSha->writeFile(fname, pSha.data(), pSha.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+                expectedFletcher[fname] = std::move(pF4);
+                expectedSha256[fname] = std::move(pSha);
+            }
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+            checkSpaceMapInvariant(*pool);
+
+            // Verify exact Merkle tree depths (L0=1, L1=2, L2=3) and checksum types on both datasets
+            const auto& f4Files = dsF4->getFiles();
+            const auto& shaFiles = dsSha->getFiles();
+            TEST_CHECK(f4Files.at("l0_small_1.bin").dnode.nLevels == 1);
+            TEST_CHECK(f4Files.at("l1_med_1.bin").dnode.nLevels == 2);
+            TEST_CHECK(f4Files.at("l2_deep_0.bin").dnode.nLevels == 3);
+            TEST_CHECK(shaFiles.at("l0_small_1.bin").dnode.nLevels == 1);
+            TEST_CHECK(shaFiles.at("l1_med_1.bin").dnode.nLevels == 2);
+            TEST_CHECK(shaFiles.at("l2_deep_0.bin").dnode.nLevels == 3);
+            TEST_CHECK(shaFiles.at("l2_deep_0.bin").dnode.checksumType == titanzfs::BP_CKSUM_SHA256);
+
+            std::vector<titanzfs::BlockPointer> shaL0, shaInd;
+            TEST_CHECK(dsSha->getFileBlockPointers("l2_deep_0.bin", shaL0, &shaInd) == titanzfs::Status::Success);
+            TEST_CHECK(shaL0.size() == 104);
+            TEST_CHECK(shaInd.size() == 5); // 1 L2 + 4 L1 indirect blocks
+            for (const auto& bp : shaL0) TEST_CHECK(titanzfs::GetChecksumType(bp) == titanzfs::BP_CKSUM_SHA256);
+            for (const auto& bp : shaInd) TEST_CHECK(titanzfs::GetChecksumType(bp) == titanzfs::BP_CKSUM_SHA256);
+
+            std::vector<titanzfs::BlockPointer> f4L0, f4Ind;
+            TEST_CHECK(dsF4->getFileBlockPointers("l2_deep_0.bin", f4L0, &f4Ind) == titanzfs::Status::Success);
+            TEST_CHECK(f4L0.size() == 104 && f4Ind.size() == 5);
+            for (const auto& bp : f4L0) TEST_CHECK(titanzfs::GetChecksumType(bp) == titanzfs::BP_CKSUM_FLETCHER4);
+            for (const auto& bp : f4Ind) TEST_CHECK(titanzfs::GetChecksumType(bp) == titanzfs::BP_CKSUM_FLETCHER4);
+
+            // Snapshot SHA-256 dataset while l2_deep_0.bin is intact
+            snapL2Expected = expectedSha256.at("l2_deep_0.bin");
+            TEST_CHECK(dsSha->createSnapshot("snap_l2", pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+            checkSpaceMapInvariant(*pool);
+
+            // Multi-TXG CoW overwrite, shrink (L2 -> L0), grow (L0 -> L2), truncate-to-zero, delete & recreate!
+            for (int round = 0; round < 5; ++round) {
+                // Shrink L2 file -> L0 (8 KiB) on even rounds, grow back -> L2 (412 KiB) on odd rounds
+                const size_t deepSz = (round % 2 == 0) ? 8192 : 421888;
+                auto newF4Deep = makePattern(deepSz, 1000 + round * 10);
+                auto newShaDeep = makePattern(deepSz, 2000 + round * 10);
+                TEST_CHECK(dsF4->writeFile("l2_deep_0.bin", newF4Deep.data(), newF4Deep.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+                TEST_CHECK(dsSha->writeFile("l2_deep_0.bin", newShaDeep.data(), newShaDeep.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+                expectedFletcher["l2_deep_0.bin"] = std::move(newF4Deep);
+                expectedSha256["l2_deep_0.bin"] = std::move(newShaDeep);
+
+                // Grow l0_small_0.bin into L1 (>64 KiB) or L2 (>384 KiB) and back
+                const size_t smallSz = (round == 2) ? 405504 : ((round % 2 == 0) ? 77824 : 6144);
+                auto newF4Small = makePattern(smallSz, 3000 + round * 10);
+                auto newShaSmall = makePattern(smallSz, 4000 + round * 10);
+                TEST_CHECK(dsF4->writeFile("l0_small_0.bin", newF4Small.data(), newF4Small.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+                TEST_CHECK(dsSha->writeFile("l0_small_0.bin", newShaSmall.data(), newShaSmall.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+                expectedFletcher["l0_small_0.bin"] = std::move(newF4Small);
+                expectedSha256["l0_small_0.bin"] = std::move(newShaSmall);
+
+                // Truncate l1_med_2.bin to 0 bytes on round 1, then repopulate on round 2
+                if (round == 1) {
+                    TEST_CHECK(dsF4->writeFile("l1_med_2.bin", nullptr, 0, pool->getCurrentTxg()) == titanzfs::Status::Success);
+                    TEST_CHECK(dsSha->writeFile("l1_med_2.bin", nullptr, 0, pool->getCurrentTxg()) == titanzfs::Status::Success);
+                    expectedFletcher["l1_med_2.bin"].clear();
+                    expectedSha256["l1_med_2.bin"].clear();
+                } else if (round == 2) {
+                    auto repF4 = makePattern(90112, 5000);
+                    auto repSha = makePattern(90112, 5001);
+                    TEST_CHECK(dsF4->writeFile("l1_med_2.bin", repF4.data(), repF4.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+                    TEST_CHECK(dsSha->writeFile("l1_med_2.bin", repSha.data(), repSha.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+                    expectedFletcher["l1_med_2.bin"] = std::move(repF4);
+                    expectedSha256["l1_med_2.bin"] = std::move(repSha);
+                }
+
+                // Delete l2_deep_1.bin on round 1, recreate it on round 3
+                if (round == 1) {
+                    TEST_CHECK(dsF4->deleteFile("l2_deep_1.bin") == titanzfs::Status::Success);
+                    TEST_CHECK(dsSha->deleteFile("l2_deep_1.bin") == titanzfs::Status::Success);
+                    expectedFletcher.erase("l2_deep_1.bin");
+                    expectedSha256.erase("l2_deep_1.bin");
+                } else if (round == 3) {
+                    auto recF4 = makePattern(413696, 6000);
+                    auto recSha = makePattern(413696, 6001);
+                    TEST_CHECK(dsF4->writeFile("l2_deep_1.bin", recF4.data(), recF4.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+                    TEST_CHECK(dsSha->writeFile("l2_deep_1.bin", recSha.data(), recSha.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+                    expectedFletcher["l2_deep_1.bin"] = std::move(recF4);
+                    expectedSha256["l2_deep_1.bin"] = std::move(recSha);
+                }
+
+                TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+                checkSpaceMapInvariant(*pool);
+            }
+        }
+
+        // Cold Re-import #1: verify persisted checksum types, all files, snapshot, scrub, then delete all & reclaim!
+        {
+            auto vdevCold = std::make_shared<titanzfs::DiskVdev>(0x2401, "w10-cow-cold1", dev);
+            titanzfs::Status st = titanzfs::Status::DeviceError;
+            auto pool = titanzfs::ZfsPool::importPool(vdevCold, &st);
+            TEST_CHECK(st == titanzfs::Status::Success && pool != nullptr);
+            checkSpaceMapInvariant(*pool);
+
+            auto dsF4 = pool->getDataset("w10tank/fletcher");
+            auto dsSha = pool->getDataset("w10tank/sha256");
+            TEST_CHECK(dsF4 != nullptr && dsSha != nullptr);
+            TEST_CHECK(dsF4->getChecksumType() == titanzfs::BP_CKSUM_FLETCHER4);
+            TEST_CHECK(dsSha->getChecksumType() == titanzfs::BP_CKSUM_SHA256);
+
+            for (const auto& [fname, exp] : expectedFletcher) {
+                std::vector<uint8_t> got;
+                TEST_CHECK(dsF4->readFile(fname, got) == titanzfs::Status::Success);
+                TEST_CHECK(got == exp);
+            }
+            for (const auto& [fname, exp] : expectedSha256) {
+                std::vector<uint8_t> got;
+                TEST_CHECK(dsSha->readFile(fname, got) == titanzfs::Status::Success);
+                TEST_CHECK(got == exp);
+            }
+
+            // Snapshot must still hold the original 416 KiB SHA-256 L2 payload bit-for-bit!
+            std::vector<uint8_t> snapGot;
+            TEST_CHECK(dsSha->readSnapshotFile("snap_l2", "l2_deep_0.bin", snapGot) == titanzfs::Status::Success);
+            TEST_CHECK(snapGot == snapL2Expected);
+
+            uint64_t scrubbed = 0, repaired = 0, detected = 0;
+            TEST_CHECK(pool->scrubPool(scrubbed, repaired, detected) == titanzfs::Status::Success);
+            TEST_CHECK(scrubbed > 200 && repaired == 0 && detected == 0);
+
+            // Delete snapshot and ALL files in both datasets, then drain 3 TXGs to reclaim every single block!
+            TEST_CHECK(dsSha->destroySnapshot("snap_l2") == titanzfs::Status::Success);
+            for (const auto& [fname, _] : expectedFletcher) {
+                TEST_CHECK(dsF4->deleteFile(fname) == titanzfs::Status::Success);
+            }
+            for (const auto& [fname, _] : expectedSha256) {
+                TEST_CHECK(dsSha->deleteFile(fname) == titanzfs::Status::Success);
+            }
+            // Drain 6 TXGs: 2 TXGs reclaim deleted user L0/L1/L2 extents, and 2 more reclaim
+            // the temporarily expanded multi-block SpaceMapPhys that carried the large deferred-free list!
+            for (int t = 0; t < 6; ++t) {
+                TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+                checkSpaceMapInvariant(*pool);
+            }
+            TEST_CHECK(pool->getLiveExtentBlockCount() == baselineLive);
+            TEST_CHECK(pool->getDeferredFreeBlockCount() == baselineDeferred);
+            TEST_CHECK(pool->getMetaslabGroup()->getTotalAllocatedBlocks() == baselineAllocated);
+        }
+
+        // Cold Re-import #2: verify zero space-map leaks persisted cleanly on disk
+        {
+            auto vdevCold2 = std::make_shared<titanzfs::DiskVdev>(0x2401, "w10-cow-cold2", dev);
+            titanzfs::Status st = titanzfs::Status::DeviceError;
+            auto pool = titanzfs::ZfsPool::importPool(vdevCold2, &st);
+            TEST_CHECK(st == titanzfs::Status::Success && pool != nullptr);
+            checkSpaceMapInvariant(*pool);
+            TEST_CHECK(pool->getLiveExtentBlockCount() == baselineLive);
+            TEST_CHECK(pool->getDeferredFreeBlockCount() == baselineDeferred);
+            TEST_CHECK(pool->getMetaslabGroup()->getTotalAllocatedBlocks() == baselineAllocated);
+
+            uint64_t scrubbed = 0, repaired = 0, detected = 0;
+            TEST_CHECK(pool->scrubPool(scrubbed, repaired, detected) == titanzfs::Status::Success);
+            TEST_CHECK(repaired == 0 && detected == 0);
+        }
+    }
+    std::cout << "PASSED\n";
+
+    // ------------------------------------------------------------------------
+    // Test 25: Wave-10 2-Disk Mirror Simultaneous Label/Uberblock/Data Bit-Rot
+    //          Self-Healing + Malformed ZfsSendStream & Binary NvList Fuzzing
+    // ------------------------------------------------------------------------
+    std::cout << "[TEST 25] Wave-10 2-Disk Mirror Bit-Rot Fuzz/Heal & SendStream/NvList Fuzzing... ";
+    {
+        auto xorshift64 = [](uint64_t& state) -> uint64_t {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            return state;
+        };
+
+        // ---- Part A: 2-Disk Mirror Simultaneous L0-L3 Label + Uberblock Ring + L0/L1/L2 Bit-Rot ----
+        constexpr uint64_t kMirBlocks = 6144; // 24 MiB per disk
+        constexpr uint64_t kMirBytes = kMirBlocks * 4096ULL;
+        auto disk0 = std::make_shared<titanzfs::MemoryBlockDevice>("W10Mir0", kMirBlocks, 4096);
+        auto disk1 = std::make_shared<titanzfs::MemoryBlockDevice>("W10Mir1", kMirBlocks, 4096);
+
+        std::vector<uint8_t> f4Payload(81920);   // 20 * 4 KiB -> L1 indirect, Fletcher-4
+        std::vector<uint8_t> shaPayload(413696); // 101 * 4 KiB -> L2 double-indirect, SHA-256!
+        {
+            uint64_t st = 0xCAFEBABE12345678ULL;
+            for (auto& b : f4Payload) b = static_cast<uint8_t>(xorshift64(st) & 0xFF);
+            for (auto& b : shaPayload) b = static_cast<uint8_t>(xorshift64(st) & 0xFF);
+        }
+
+        uint64_t latestTxg = 0;
+        std::vector<titanzfs::BlockPointer> f4L0Bps, f4IndBps, shaL0Bps, shaIndBps;
+        std::vector<uint8_t> validSendStream;
+        std::vector<uint8_t> validNvListBytes;
+
+        {
+            auto mir = std::make_shared<titanzfs::MirrorVdev>(0x2500, "w10-mirror");
+            mir->addChild(std::make_shared<titanzfs::DiskVdev>(0x2501, "w10-d0", disk0));
+            mir->addChild(std::make_shared<titanzfs::DiskVdev>(0x2502, "w10-d1", disk1));
+            auto pool = titanzfs::ZfsPool::createPool("w10mir", mir);
+            TEST_CHECK(pool != nullptr);
+
+            TEST_CHECK(pool->createDataset("w10mir/f4") == titanzfs::Status::Success);
+            TEST_CHECK(pool->createDataset("w10mir/sha") == titanzfs::Status::Success);
+            auto dsF4 = pool->getDataset("w10mir/f4");
+            auto dsSha = pool->getDataset("w10mir/sha");
+            dsF4->setRecordSize(4096);
+            dsF4->setCompressionEnabled(false);
+            dsF4->setChecksumType(titanzfs::BP_CKSUM_FLETCHER4);
+            dsSha->setRecordSize(4096);
+            dsSha->setCompressionEnabled(false);
+            dsSha->setChecksumType(titanzfs::BP_CKSUM_SHA256);
+
+            // Commit multiple TXGs so historical uberblock ring slots are populated
+            TEST_CHECK(dsF4->writeFile("f4_l1.bin", f4Payload.data(), f4Payload.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+
+            TEST_CHECK(dsSha->writeFile("sha_l2.bin", shaPayload.data(), shaPayload.size(), pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(dsSha->createSnapshot("snap_base", pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+
+            TEST_CHECK(dsF4->createSnapshot("snap_f4", pool->getCurrentTxg()) == titanzfs::Status::Success);
+            TEST_CHECK(pool->syncTransactionGroup() == titanzfs::Status::Success);
+            latestTxg = pool->getCurrentTxg();
+            TEST_CHECK(latestTxg >= 4);
+
+            TEST_CHECK(dsF4->getFileBlockPointers("f4_l1.bin", f4L0Bps, &f4IndBps) == titanzfs::Status::Success);
+            TEST_CHECK(dsSha->getFileBlockPointers("sha_l2.bin", shaL0Bps, &shaIndBps) == titanzfs::Status::Success);
+            TEST_CHECK(f4L0Bps.size() == 20 && f4IndBps.size() == 1);
+            TEST_CHECK(shaL0Bps.size() == 101 && shaIndBps.size() == 5); // 1 L2 + 4 L1
+
+            // Export a valid send stream & label NVList as seed corpora for Part B fuzzing
+            TEST_CHECK(dsF4->sendSnapshot("snap_f4", validSendStream) == titanzfs::Status::Success);
+            TEST_CHECK(!validSendStream.empty());
+
+            titanzfs::NvList cfg;
+            TEST_CHECK(titanzfs::ZfsPool::readLabelConfig(*mir, cfg) == titanzfs::Status::Success);
+            validNvListBytes = cfg.encode();
+            TEST_CHECK(!validNvListBytes.empty());
+        }
+
+        const uint64_t activeSlot = latestTxg % titanzfs::UBERBLOCK_RING_SLOTS;
+        const uint64_t prevSlot = (latestTxg - 1) % titanzfs::UBERBLOCK_RING_SLOTS;
+        const uint64_t unusedSlot = (latestTxg + 17) % titanzfs::UBERBLOCK_RING_SLOTS;
+
+        auto corruptRegion = [&](const std::shared_ptr<titanzfs::MemoryBlockDevice>& d, uint64_t off, uint8_t xorMask) {
+            d->corruptByte(off, xorMask);
+        };
+
+        // 1. Corrupt Vdev Label vdev_phys across BOTH legs simultaneously (including BOTH L0 labels!)
+        //    Surviving good copies: disk0 L1/L3, disk1 L2
+        corruptRegion(disk0, titanzfs::VdevLabelOffset(kMirBytes, 0) + titanzfs::VDEV_PHYS_OFFSET + 32, 0x5A);
+        corruptRegion(disk0, titanzfs::VdevLabelOffset(kMirBytes, 2) + titanzfs::VDEV_PHYS_OFFSET + 64, 0xA5);
+        corruptRegion(disk1, titanzfs::VdevLabelOffset(kMirBytes, 0) + titanzfs::VDEV_PHYS_OFFSET + 40, 0xFF);
+        corruptRegion(disk1, titanzfs::VdevLabelOffset(kMirBytes, 1) + titanzfs::VDEV_PHYS_OFFSET + 80, 0x3C);
+        corruptRegion(disk1, titanzfs::VdevLabelOffset(kMirBytes, 3) + titanzfs::VDEV_PHYS_OFFSET + 96, 0xC3);
+
+        // 2. Corrupt active Uberblock across BOTH legs simultaneously (including BOTH L0 active uberblocks!)
+        //    Surviving good copies: disk0 L2, disk1 L1/L3
+        corruptRegion(disk0, titanzfs::VdevLabelOffset(kMirBytes, 0) + titanzfs::VDEV_UBERBLOCK_OFFSET + activeSlot * titanzfs::UBERBLOCK_SIZE + 16, 0x77);
+        corruptRegion(disk0, titanzfs::VdevLabelOffset(kMirBytes, 1) + titanzfs::VDEV_UBERBLOCK_OFFSET + activeSlot * titanzfs::UBERBLOCK_SIZE + 24, 0x88);
+        corruptRegion(disk0, titanzfs::VdevLabelOffset(kMirBytes, 3) + titanzfs::VDEV_UBERBLOCK_OFFSET + activeSlot * titanzfs::UBERBLOCK_SIZE + 32, 0x99);
+        corruptRegion(disk1, titanzfs::VdevLabelOffset(kMirBytes, 0) + titanzfs::VDEV_UBERBLOCK_OFFSET + activeSlot * titanzfs::UBERBLOCK_SIZE + 16, 0x66);
+        corruptRegion(disk1, titanzfs::VdevLabelOffset(kMirBytes, 2) + titanzfs::VDEV_UBERBLOCK_OFFSET + activeSlot * titanzfs::UBERBLOCK_SIZE + 48, 0x55);
+
+        // 3. Corrupt historical Uberblock slot & inject bit-rot into an unused Uberblock slot
+        corruptRegion(disk0, titanzfs::VdevLabelOffset(kMirBytes, 1) + titanzfs::VDEV_UBERBLOCK_OFFSET + prevSlot * titanzfs::UBERBLOCK_SIZE + 20, 0xAA);
+        corruptRegion(disk1, titanzfs::VdevLabelOffset(kMirBytes, 3) + titanzfs::VDEV_UBERBLOCK_OFFSET + prevSlot * titanzfs::UBERBLOCK_SIZE + 20, 0xBB);
+        corruptRegion(disk0, titanzfs::VdevLabelOffset(kMirBytes, 2) + titanzfs::VDEV_UBERBLOCK_OFFSET + unusedSlot * titanzfs::UBERBLOCK_SIZE + 10, 0x42);
+
+        // 4. Simultaneously corrupt disjoint L0, L1, and L2 data/indirect blocks across Disk 0 and Disk 1
+        //    (Fletcher-4 AND SHA-256!)
+        corruptRegion(disk0, f4L0Bps[0].dva[0].offset + 17, 0xFE);
+        corruptRegion(disk1, f4L0Bps[5].dva[0].offset + 250, 0xED);
+        corruptRegion(disk0, f4IndBps[0].dva[0].offset + 64, 0xDC);
+
+        corruptRegion(disk0, shaL0Bps[0].dva[0].offset + 33, 0xCB);
+        corruptRegion(disk1, shaL0Bps[40].dva[0].offset + 512, 0xBA);
+        corruptRegion(disk0, shaL0Bps[99].dva[0].offset + 1024, 0xA9);
+        corruptRegion(disk1, shaIndBps[0].dva[0].offset + 16, 0x98); // L2 double-indirect block on disk1!
+        corruptRegion(disk0, shaIndBps[2].dva[0].offset + 48, 0x87); // L1 indirect block on disk0!
+
+        // Cold import from raw devices despite L0 destroyed on BOTH disks!
+        {
+            titanzfs::Status impSt = titanzfs::Status::DeviceError;
+            auto coldPool = titanzfs::ZfsPool::importPoolFromDevices({ disk0, disk1 }, &impSt);
+            TEST_CHECK(impSt == titanzfs::Status::Success && coldPool != nullptr);
+            TEST_CHECK(coldPool->getCurrentTxg() == latestTxg);
+
+            auto dsF4 = coldPool->getDataset("w10mir/f4");
+            auto dsSha = coldPool->getDataset("w10mir/sha");
+            TEST_CHECK(dsF4 != nullptr && dsSha != nullptr);
+            TEST_CHECK(dsSha->getChecksumType() == titanzfs::BP_CKSUM_SHA256);
+
+            // Transparent mirror failover reads must return 100% bit-exact data for BOTH algorithms
+            std::vector<uint8_t> gotF4, gotSha, gotSnap;
+            TEST_CHECK(dsF4->readFile("f4_l1.bin", gotF4) == titanzfs::Status::Success && gotF4 == f4Payload);
+            TEST_CHECK(dsSha->readFile("sha_l2.bin", gotSha) == titanzfs::Status::Success && gotSha == shaPayload);
+            TEST_CHECK(dsSha->readSnapshotFile("snap_base", "sha_l2.bin", gotSnap) == titanzfs::Status::Success && gotSnap == shaPayload);
+
+            // Inject fresh post-read bit-rot on BOTH legs so scrubPool MUST repair Fletcher-4 & SHA-256 blocks
+            corruptRegion(disk0, f4L0Bps[2].dva[0].offset + 99, 0x11);
+            corruptRegion(disk1, f4L0Bps[9].dva[0].offset + 77, 0x22);
+            corruptRegion(disk0, shaL0Bps[12].dva[0].offset + 55, 0x33);
+            corruptRegion(disk1, shaL0Bps[75].dva[0].offset + 88, 0x44);
+            corruptRegion(disk1, shaIndBps[1].dva[0].offset + 32, 0x55);
+
+            // First scrub repairs EVERY corrupted label, uberblock ring slot, indirect block & data block
+            uint64_t scrubbed1 = 0, repaired1 = 0, detected1 = 0;
+            TEST_CHECK(coldPool->scrubPool(scrubbed1, repaired1, detected1) == titanzfs::Status::Success);
+            TEST_CHECK(detected1 == 0);
+            TEST_CHECK(repaired1 >= 18); // 5 vdev_phys + 5 active UBs + 2 hist UBs + 1 unused UB + >=5 data/ind blocks!
+
+            // Verify raw byte-for-byte equality across ALL 4 Vdev Labels (vdev_phys + full 128-slot UB ring)
+            for (uint32_t lbl = 0; lbl < titanzfs::VDEV_LABEL_COUNT; ++lbl) {
+                const uint64_t lblOff = titanzfs::VdevLabelOffset(kMirBytes, lbl);
+                std::vector<uint8_t> p0(static_cast<size_t>(titanzfs::VDEV_PHYS_SIZE));
+                std::vector<uint8_t> p1(static_cast<size_t>(titanzfs::VDEV_PHYS_SIZE));
+                TEST_CHECK(disk0->readRawBytes(lblOff + titanzfs::VDEV_PHYS_OFFSET, p0));
+                TEST_CHECK(disk1->readRawBytes(lblOff + titanzfs::VDEV_PHYS_OFFSET, p1));
+                TEST_CHECK(p0 == p1);
+
+                std::vector<uint8_t> r0(static_cast<size_t>(titanzfs::VDEV_UBERBLOCK_RING_BYTES));
+                std::vector<uint8_t> r1(static_cast<size_t>(titanzfs::VDEV_UBERBLOCK_RING_BYTES));
+                TEST_CHECK(disk0->readRawBytes(lblOff + titanzfs::VDEV_UBERBLOCK_OFFSET, r0));
+                TEST_CHECK(disk1->readRawBytes(lblOff + titanzfs::VDEV_UBERBLOCK_OFFSET, r1));
+                TEST_CHECK(r0 == r1);
+            }
+
+            // Verify raw byte-for-byte equality at all corrupted data & indirect blocks
+            auto verifyEqualBlock = [&](uint64_t off) {
+                std::vector<uint8_t> b0(4096), b1(4096);
+                TEST_CHECK(disk0->readRawBytes(off, b0));
+                TEST_CHECK(disk1->readRawBytes(off, b1));
+                TEST_CHECK(b0 == b1);
+            };
+            verifyEqualBlock(f4L0Bps[0].dva[0].offset);
+            verifyEqualBlock(f4L0Bps[2].dva[0].offset);
+            verifyEqualBlock(f4L0Bps[5].dva[0].offset);
+            verifyEqualBlock(f4L0Bps[9].dva[0].offset);
+            verifyEqualBlock(f4IndBps[0].dva[0].offset);
+            verifyEqualBlock(shaL0Bps[0].dva[0].offset);
+            verifyEqualBlock(shaL0Bps[12].dva[0].offset);
+            verifyEqualBlock(shaL0Bps[40].dva[0].offset);
+            verifyEqualBlock(shaL0Bps[75].dva[0].offset);
+            verifyEqualBlock(shaL0Bps[99].dva[0].offset);
+            verifyEqualBlock(shaIndBps[0].dva[0].offset);
+            verifyEqualBlock(shaIndBps[1].dva[0].offset);
+            verifyEqualBlock(shaIndBps[2].dva[0].offset);
+
+            // Second scrub must report 0 errors detected and 0 repairs needed
+            uint64_t scrubbed2 = 0, repaired2 = 0, detected2 = 0;
+            TEST_CHECK(coldPool->scrubPool(scrubbed2, repaired2, detected2) == titanzfs::Status::Success);
+            TEST_CHECK(scrubbed2 == scrubbed1 && repaired2 == 0 && detected2 == 0);
+        }
+
+        // Cold-import BOTH healed disks independently solo (no mirror partner!)
+        for (int leg = 0; leg < 2; ++leg) {
+            auto soloVdev = std::make_shared<titanzfs::DiskVdev>(0x2550 + leg, leg == 0 ? "solo0" : "solo1",
+                                                                 leg == 0 ? disk0 : disk1);
+            titanzfs::Status soloSt = titanzfs::Status::DeviceError;
+            auto soloPool = titanzfs::ZfsPool::importPool(soloVdev, &soloSt);
+            TEST_CHECK(soloSt == titanzfs::Status::Success && soloPool != nullptr);
+            TEST_CHECK(soloPool->getCurrentTxg() == latestTxg);
+
+            std::vector<uint8_t> gotF4, gotSha;
+            TEST_CHECK(soloPool->getDataset("w10mir/f4")->readFile("f4_l1.bin", gotF4) == titanzfs::Status::Success);
+            TEST_CHECK(gotF4 == f4Payload);
+            TEST_CHECK(soloPool->getDataset("w10mir/sha")->readFile("sha_l2.bin", gotSha) == titanzfs::Status::Success);
+            TEST_CHECK(gotSha == shaPayload);
+
+            uint64_t s = 0, r = 0, d = 0;
+            TEST_CHECK(soloPool->scrubPool(s, r, d) == titanzfs::Status::Success);
+            TEST_CHECK(r == 0 && d == 0);
+        }
+
+        // ---- Part B: Malformed ZfsSendStream & Binary NvList Deterministic PRNG Fuzzing (260+ cases) ----
+        uint64_t rng = 0x544954414E5A4653ULL; // "TITANZFS"
+
+        // 1. Targeted NvList OOB-underflow & DoS regression vectors
+        {
+            // Exact regression for pairEnd - cursor underflow when encodedSize == 20 and NV_TYPE_STRING
+            std::vector<uint8_t> underflowNvl = {
+                0x01, 0x01, 0x00, 0x00, // encoding=XDR, endian=LE
+                0x00, 0x00, 0x00, 0x00, // version=0
+                0x00, 0x00, 0x00, 0x01, // flags=UNIQUE_NAME
+                0x00, 0x00, 0x00, 0x14, // encodedSize = 20 (ends right after elemCount!)
+                0x00, 0x00, 0x00, 0x14, // decodedSize = 20
+                0x00, 0x00, 0x00, 0x00, // nameLen = 0 (padded 0)
+                0x00, 0x00, 0x00, 0x09, // type = NV_TYPE_STRING
+                0x00, 0x00, 0x00, 0x01, // elemCount = 1  <-- pairEnd is HERE!
+                0x00, 0x00, 0x00, 0xFF, // trailing bytes past pairEnd (would previously be read as strLen!)
+                0x41, 0x42, 0x43, 0x44
+            };
+            titanzfs::NvList out;
+            TEST_CHECK(!titanzfs::NvList::decode(underflowNvl, out));
+
+            // Huge NV_TYPE_NVLIST_ARRAY elemCount bomb
+            std::vector<uint8_t> arrayBomb = {
+                0x01, 0x01, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x01,
+                0x00, 0x00, 0x00, 0x18, // encodedSize = 24
+                0x00, 0x00, 0x00, 0x18,
+                0x00, 0x00, 0x00, 0x01, // nameLen = 1
+                0x61, 0x00, 0x00, 0x00, // "a" + pad
+                0x00, 0x00, 0x00, 0x14, // NV_TYPE_NVLIST_ARRAY
+                0xFF, 0xFF, 0xFF, 0xFF  // 4 billion elements
+            };
+            TEST_CHECK(!titanzfs::NvList::decode(arrayBomb, out));
+        }
+
+        // 2. 130 deterministic PRNG fuzz cases against binary NvList::decode
+        for (int iter = 0; iter < 130; ++iter) {
+            std::vector<uint8_t> buf;
+            if (iter < 75 && !validNvListBytes.empty()) {
+                // Mutate real encoded pool config NVList (bit flips, truncations, size-field corruptions)
+                buf = validNvListBytes;
+                const uint64_t mode = xorshift64(rng) % 4;
+                if (mode == 0 && buf.size() > 8) {
+                    buf.resize(static_cast<size_t>(xorshift64(rng) % buf.size()));
+                } else if (mode == 1) {
+                    const size_t flips = 1 + static_cast<size_t>(xorshift64(rng) % 12);
+                    for (size_t f = 0; f < flips; ++f) {
+                        buf[static_cast<size_t>(xorshift64(rng) % buf.size())] ^=
+                            static_cast<uint8_t>(1u << (xorshift64(rng) % 8));
+                    }
+                } else if (mode == 2 && buf.size() >= 20) {
+                    // Overwrite a 4-byte BE integer at a 4-byte boundary with an adversarial length/type
+                    const size_t pos = static_cast<size_t>((xorshift64(rng) % (buf.size() / 4)) * 4);
+                    const uint32_t evilVals[] = { 0u, 1u, 16u, 20u, 0x7FFFFFFFu, 0xFFFFFFFFu };
+                    const uint32_t v = evilVals[xorshift64(rng) % 6];
+                    buf[pos + 0] = static_cast<uint8_t>((v >> 24) & 0xFF);
+                    buf[pos + 1] = static_cast<uint8_t>((v >> 16) & 0xFF);
+                    buf[pos + 2] = static_cast<uint8_t>((v >> 8) & 0xFF);
+                    buf[pos + 3] = static_cast<uint8_t>(v & 0xFF);
+                } else {
+                    const size_t extra = static_cast<size_t>(xorshift64(rng) % 128);
+                    for (size_t e = 0; e < extra; ++e) buf.push_back(static_cast<uint8_t>(xorshift64(rng) & 0xFF));
+                }
+            } else {
+                // Pure random fuzz buffer (0..1024 bytes)
+                const size_t len = static_cast<size_t>(xorshift64(rng) % 1025);
+                buf.resize(len);
+                for (size_t i = 0; i < len; ++i) buf[i] = static_cast<uint8_t>(xorshift64(rng) & 0xFF);
+            }
+            titanzfs::NvList parsed;
+            (void)titanzfs::NvList::decode(buf, parsed);
+        }
+
+        // 3. Targeted malformed ZfsSendStream cases (valid Fletcher-4 header checksum, bad semantic payload!)
+        auto stampStream = [](std::vector<uint8_t>& buf) {
+            if (buf.size() < sizeof(titanzfs::ZfsStreamHeader)) return;
+            titanzfs::ZfsStreamHeader hdr{};
+            std::memcpy(&hdr, buf.data(), sizeof(hdr));
+            hdr.streamChecksum = titanzfs::Fletcher4::Compute(
+                std::span<const uint8_t>(buf.data() + sizeof(hdr), buf.size() - sizeof(hdr)));
+            std::memcpy(buf.data(), &hdr, sizeof(hdr));
+        };
+
+        {
+            titanzfs::ZfsDataset sink("fuzz/sink");
+            // Case 1: pathLength == 0
+            {
+                std::vector<uint8_t> s(sizeof(titanzfs::ZfsStreamHeader) + sizeof(titanzfs::ZfsStreamFileRecord), 0);
+                titanzfs::ZfsStreamHeader h{}; h.magic = 0x5A46535354524D31ULL; h.fileCount = 1; h.streamBirthTxg = 2;
+                titanzfs::ZfsStreamFileRecord r{}; r.pathLength = 0; r.isDirectory = 0;
+                std::memcpy(s.data(), &h, sizeof(h));
+                std::memcpy(s.data() + sizeof(h), &r, sizeof(r));
+                stampStream(s);
+                TEST_CHECK(sink.receiveStream(s) != titanzfs::Status::Success);
+            }
+            // Case 2: directory with non-zero payloadSize
+            {
+                std::vector<uint8_t> s(sizeof(titanzfs::ZfsStreamHeader) + sizeof(titanzfs::ZfsStreamFileRecord) + 4, 0);
+                titanzfs::ZfsStreamHeader h{}; h.magic = 0x5A46535354524D31ULL; h.fileCount = 1; h.streamBirthTxg = 2;
+                titanzfs::ZfsStreamFileRecord r{}; r.pathLength = 3; r.isDirectory = 1; r.payloadSize = 1; r.uncompressedSize = 1;
+                std::memcpy(s.data(), &h, sizeof(h));
+                std::memcpy(s.data() + sizeof(h), &r, sizeof(r));
+                s[sizeof(h) + sizeof(r) + 0] = 'd';
+                s[sizeof(h) + sizeof(r) + 1] = 'i';
+                s[sizeof(h) + sizeof(r) + 2] = 'r';
+                stampStream(s);
+                TEST_CHECK(sink.receiveStream(s) != titanzfs::Status::Success);
+            }
+            // Case 3: payloadSize > 0 with uncompressedSize == 0
+            {
+                std::vector<uint8_t> s(sizeof(titanzfs::ZfsStreamHeader) + sizeof(titanzfs::ZfsStreamFileRecord) + 5, 0);
+                titanzfs::ZfsStreamHeader h{}; h.magic = 0x5A46535354524D31ULL; h.fileCount = 1; h.streamBirthTxg = 2;
+                titanzfs::ZfsStreamFileRecord r{}; r.pathLength = 1; r.payloadSize = 4; r.uncompressedSize = 0; r.compType = titanzfs::BP_COMP_LZ4;
+                r.payloadChecksum = titanzfs::Fletcher4::Compute(std::span<const uint8_t>(s.data() + sizeof(h) + sizeof(r) + 1, 4));
+                std::memcpy(s.data(), &h, sizeof(h));
+                std::memcpy(s.data() + sizeof(h), &r, sizeof(r));
+                s[sizeof(h) + sizeof(r)] = 'x';
+                stampStream(s);
+                TEST_CHECK(sink.receiveStream(s) != titanzfs::Status::Success);
+            }
+            // Case 4: malformed RLE payload with valid payloadChecksum & streamChecksum
+            {
+                std::vector<uint8_t> badRle = { 0x00, 0x41 }; // run == 0 must be rejected!
+                std::vector<uint8_t> s(sizeof(titanzfs::ZfsStreamHeader) + sizeof(titanzfs::ZfsStreamFileRecord) + 1 + badRle.size(), 0);
+                titanzfs::ZfsStreamHeader h{}; h.magic = 0x5A46535354524D31ULL; h.fileCount = 1; h.streamBirthTxg = 2;
+                titanzfs::ZfsStreamFileRecord r{}; r.pathLength = 1; r.payloadSize = badRle.size(); r.uncompressedSize = 16;
+                r.compType = titanzfs::BP_COMP_RLE;
+                r.payloadChecksum = titanzfs::Fletcher4::Compute(badRle);
+                std::memcpy(s.data(), &h, sizeof(h));
+                std::memcpy(s.data() + sizeof(h), &r, sizeof(r));
+                s[sizeof(h) + sizeof(r)] = 'r';
+                std::memcpy(s.data() + sizeof(h) + sizeof(r) + 1, badRle.data(), badRle.size());
+                stampStream(s);
+                TEST_CHECK(sink.receiveStream(s) != titanzfs::Status::Success);
+            }
+        }
+
+        // 4. 130 deterministic PRNG fuzz cases against ZfsDataset::receiveStream (raw + checksum-stamped)
+        for (int iter = 0; iter < 130; ++iter) {
+            std::vector<uint8_t> stream;
+            if (iter < 80 && !validSendStream.empty()) {
+                stream = validSendStream;
+                const uint64_t mode = xorshift64(rng) % 4;
+                if (mode == 0 && stream.size() > 16) {
+                    stream.resize(static_cast<size_t>(xorshift64(rng) % stream.size()));
+                } else if (mode == 1) {
+                    const size_t flips = 1 + static_cast<size_t>(xorshift64(rng) % 16);
+                    for (size_t f = 0; f < flips; ++f) {
+                        stream[static_cast<size_t>(xorshift64(rng) % stream.size())] ^=
+                            static_cast<uint8_t>(1u << (xorshift64(rng) % 8));
+                    }
+                    // Half the time re-stamp valid Fletcher-4 streamChecksum to penetrate deep into record/decompressor parsing!
+                    if (iter % 2 == 0) stampStream(stream);
+                } else if (mode == 2 && stream.size() >= sizeof(titanzfs::ZfsStreamHeader) + sizeof(titanzfs::ZfsStreamFileRecord)) {
+                    // Mutate record fields directly and re-stamp header checksum
+                    titanzfs::ZfsStreamFileRecord r{};
+                    std::memcpy(&r, stream.data() + sizeof(titanzfs::ZfsStreamHeader), sizeof(r));
+                    switch (xorshift64(rng) % 5) {
+                        case 0: r.pathLength = static_cast<uint32_t>(xorshift64(rng)); break;
+                        case 1: r.uncompressedSize = xorshift64(rng); break;
+                        case 2: r.payloadSize = xorshift64(rng); break;
+                        case 3: r.compType = xorshift64(rng) % 8; break;
+                        default: r.isDirectory = static_cast<uint32_t>(xorshift64(rng)); break;
+                    }
+                    std::memcpy(stream.data() + sizeof(titanzfs::ZfsStreamHeader), &r, sizeof(r));
+                    stampStream(stream);
+                } else {
+                    const size_t cut = sizeof(titanzfs::ZfsStreamHeader) +
+                                       static_cast<size_t>(xorshift64(rng) % (stream.size() - sizeof(titanzfs::ZfsStreamHeader) + 1));
+                    stream.resize(cut);
+                    stampStream(stream);
+                }
+            } else {
+                const size_t len = static_cast<size_t>(xorshift64(rng) % 2048);
+                stream.resize(len);
+                for (size_t i = 0; i < len; ++i) stream[i] = static_cast<uint8_t>(xorshift64(rng) & 0xFF);
+                if (iter % 3 == 0 && len >= sizeof(titanzfs::ZfsStreamHeader)) {
+                    titanzfs::ZfsStreamHeader h{};
+                    h.magic = 0x5A46535354524D31ULL;
+                    h.fileCount = 1 + (xorshift64(rng) % 5);
+                    h.streamBirthTxg = 2;
+                    std::memcpy(stream.data(), &h, sizeof(h));
+                    stampStream(stream);
+                }
+            }
+            titanzfs::ZfsDataset fuzzDs("fuzz/stream");
+            (void)fuzzDs.receiveStream(stream);
         }
     }
     std::cout << "PASSED\n";

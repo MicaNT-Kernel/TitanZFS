@@ -411,19 +411,30 @@ public:
 
     // Inspect a Vdev's labels (L0-L3) and decode the first Fletcher-4-valid NVList pool configuration
     static Status readLabelConfig(IVdev& vdev, NvList& outConfig) {
-        const uint64_t totalBytes = vdev.getTotalCapacity();
-        if (totalBytes < VDEV_LABEL_COUNT * VDEV_LABEL_SIZE) return Status::InvalidParameter;
+        std::vector<IVdev*> targets;
+        if (auto* mir = dynamic_cast<MirrorVdev*>(&vdev)) {
+            for (const auto& c : mir->getChildren()) {
+                if (c && c->getState() != VdevState::Faulted) targets.push_back(c.get());
+            }
+        }
+        if (targets.empty()) {
+            targets.push_back(&vdev);
+        }
 
         std::vector<uint8_t> physBuf(static_cast<size_t>(VDEV_PHYS_SIZE));
-        for (uint32_t lbl = 0; lbl < VDEV_LABEL_COUNT; ++lbl) {
-            const uint64_t lblOff = VdevLabelOffset(totalBytes, lbl);
-            if (vdev.read(lblOff + VDEV_PHYS_OFFSET, physBuf.size(), physBuf.data(), nullptr) != Status::Success) {
-                continue;
-            }
-            if (!Fletcher4::VerifyZioEck(physBuf)) continue;
-            std::span<const uint8_t> nvlSpan(physBuf.data(), physBuf.size() - sizeof(ZioEck));
-            if (NvList::decode(nvlSpan, outConfig)) {
-                return Status::Success;
+        for (IVdev* target : targets) {
+            const uint64_t totalBytes = target->getTotalCapacity();
+            if (totalBytes < VDEV_LABEL_COUNT * VDEV_LABEL_SIZE) continue;
+            for (uint32_t lbl = 0; lbl < VDEV_LABEL_COUNT; ++lbl) {
+                const uint64_t lblOff = VdevLabelOffset(totalBytes, lbl);
+                if (target->read(lblOff + VDEV_PHYS_OFFSET, physBuf.size(), physBuf.data(), nullptr) != Status::Success) {
+                    continue;
+                }
+                if (!Fletcher4::VerifyZioEck(physBuf)) continue;
+                std::span<const uint8_t> nvlSpan(physBuf.data(), physBuf.size() - sizeof(ZioEck));
+                if (NvList::decode(nvlSpan, outConfig)) {
+                    return Status::Success;
+                }
             }
         }
         return Status::DataChecksumError;
@@ -547,6 +558,30 @@ public:
         return metaslabGroup_;
     }
 
+    [[nodiscard]] uint64_t getLiveExtentBlockCount() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        uint64_t total = 0;
+        for (const auto& [startBlk, cnt] : prevLiveExtents_) {
+            (void)startBlk;
+            total += cnt;
+        }
+        return total;
+    }
+
+    [[nodiscard]] uint64_t getDeferredFreeBlockCount() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        uint64_t total = 0;
+        for (const auto& [startBlk, cnt] : readyToFree_) {
+            (void)startBlk;
+            total += cnt;
+        }
+        for (const auto& [startBlk, cnt] : pendingFree_) {
+            (void)startBlk;
+            total += cnt;
+        }
+        return total;
+    }
+
     // Dataset Management
     Status createDataset(const std::string& dsName) {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -614,7 +649,7 @@ public:
         auto mirrorVdev = std::dynamic_pointer_cast<MirrorVdev>(rootVdev_);
 
         auto scrubExternalCsBlock = [&](uint64_t offset, size_t size, const Checksum256& expectedCs,
-                                        std::vector<uint8_t>* outGoodBytes) -> Status {
+                                        uint64_t cksumType, std::vector<uint8_t>* outGoodBytes) -> Status {
             if (size == 0) return Status::Success;
             if (mirrorVdev) {
                 const auto& children = mirrorVdev->getChildren();
@@ -625,7 +660,14 @@ public:
                 for (size_t i = 0; i < children.size(); ++i) {
                     if (children[i]->getState() == VdevState::Faulted) continue;
                     std::vector<uint8_t> legBuf(size);
-                    Status st = children[i]->read(offset, size, legBuf.data(), &expectedCs);
+                    Status st = (cksumType == BP_CKSUM_SHA256)
+                        ? children[i]->read(offset, size, legBuf.data(), nullptr)
+                        : children[i]->read(offset, size, legBuf.data(), &expectedCs);
+                    if (st == Status::Success && cksumType == BP_CKSUM_SHA256) {
+                        if (!Sha256::Verify(legBuf, expectedCs)) {
+                            st = Status::DataChecksumError;
+                        }
+                    }
                     if (st == Status::Success) {
                         if (!foundGood) {
                             goodBuf = std::move(legBuf);
@@ -656,8 +698,15 @@ public:
             } else {
                 std::vector<uint8_t> buf(size);
                 const uint64_t cksumErrsBefore = rootVdev_->getChecksumErrors();
-                Status st = rootVdev_->read(offset, size, buf.data(), &expectedCs);
+                Status st = (cksumType == BP_CKSUM_SHA256)
+                    ? rootVdev_->read(offset, size, buf.data(), nullptr)
+                    : rootVdev_->read(offset, size, buf.data(), &expectedCs);
                 const uint64_t cksumErrsAfter = rootVdev_->getChecksumErrors();
+                if (st == Status::Success && cksumType == BP_CKSUM_SHA256) {
+                    if (!Sha256::Verify(buf, expectedCs)) {
+                        st = Status::DataChecksumError;
+                    }
+                }
 
                 if (st == Status::Success) {
                     ++blocksScrubbed;
@@ -674,65 +723,164 @@ public:
             }
         };
 
-        auto scrubZioEckBlock = [&](uint64_t offset, size_t size) -> Status {
-            if (size < sizeof(ZioEck)) return Status::InvalidParameter;
+        // 1. Scrub all 4 Vdev Labels (L0-L3: vdev_phys NVList + full 128-slot Uberblock Ring)
+        //    with cross-mirror AND cross-label redundancy self-healing!
+        const uint64_t totalBytes = rootVdev_->getTotalCapacity();
+        if (totalBytes >= VDEV_LABEL_COUNT * VDEV_LABEL_SIZE) {
+            std::vector<IVdev*> legs;
             if (mirrorVdev) {
-                const auto& children = mirrorVdev->getChildren();
-                std::vector<uint8_t> goodBuf(size);
-                bool foundGood = false;
-                std::vector<size_t> corruptLegs;
+                for (const auto& c : mirrorVdev->getChildren()) {
+                    if (c && c->getState() != VdevState::Faulted) legs.push_back(c.get());
+                }
+            } else {
+                legs.push_back(rootVdev_.get());
+            }
 
-                for (size_t i = 0; i < children.size(); ++i) {
-                    if (children[i]->getState() == VdevState::Faulted) continue;
-                    std::vector<uint8_t> legBuf(size);
-                    Status st = children[i]->read(offset, size, legBuf.data(), nullptr);
-                    if (st == Status::Success && Fletcher4::VerifyZioEck(legBuf)) {
-                        if (!foundGood) {
-                            goodBuf = std::move(legBuf);
-                            foundGood = true;
+            if (!legs.empty()) {
+                // 1a. Vdev Label vdev_phys NVList across all (leg, L0..L3)
+                std::vector<uint8_t> goodPhysBuf;
+                std::vector<std::pair<IVdev*, uint64_t>> corruptPhysLocs;
+                for (uint32_t lbl = 0; lbl < VDEV_LABEL_COUNT; ++lbl) {
+                    for (IVdev* leg : legs) {
+                        const uint64_t legBytes = leg->getTotalCapacity();
+                        if (legBytes < VDEV_LABEL_COUNT * VDEV_LABEL_SIZE) continue;
+                        const uint64_t off = VdevLabelOffset(legBytes, lbl) + VDEV_PHYS_OFFSET;
+                        std::vector<uint8_t> physBuf(static_cast<size_t>(VDEV_PHYS_SIZE));
+                        Status st = leg->read(off, physBuf.size(), physBuf.data(), nullptr);
+                        NvList parsedCheck;
+                        const bool ok = (st == Status::Success) &&
+                                        Fletcher4::VerifyZioEck(physBuf) &&
+                                        NvList::decode(std::span<const uint8_t>(physBuf.data(), physBuf.size() - sizeof(ZioEck)), parsedCheck) &&
+                                        parsedCheck.getString("name").has_value();
+                        if (ok) {
+                            if (goodPhysBuf.empty()) goodPhysBuf = std::move(physBuf);
+                        } else if (st == Status::Success) {
+                            corruptPhysLocs.emplace_back(leg, off);
                         }
-                    } else if (st == Status::Success) {
-                        corruptLegs.push_back(i);
                     }
                 }
-
-                if (foundGood) {
-                    ++blocksScrubbed;
-                    for (size_t badIdx : corruptLegs) {
-                        if (children[badIdx]->write(offset, size, goodBuf.data()) == Status::Success) {
+                if (!goodPhysBuf.empty()) {
+                    blocksScrubbed += VDEV_LABEL_COUNT;
+                    for (const auto& [leg, off] : corruptPhysLocs) {
+                        if (leg->write(off, goodPhysBuf.size(), goodPhysBuf.data()) == Status::Success) {
                             ++errorsRepaired;
                         } else {
                             ++errorsDetected;
                             overallStatus = Status::DeviceError;
                         }
                     }
-                    return Status::Success;
                 } else {
-                    ++errorsDetected;
+                    errorsDetected += VDEV_LABEL_COUNT;
                     overallStatus = Status::DataChecksumError;
-                    return Status::DataChecksumError;
                 }
-            } else {
-                std::vector<uint8_t> buf(size);
-                Status st = rootVdev_->read(offset, size, buf.data(), nullptr);
-                if (st == Status::Success && Fletcher4::VerifyZioEck(buf)) {
-                    ++blocksScrubbed;
-                    return Status::Success;
-                }
-                ++errorsDetected;
-                overallStatus = Status::DataChecksumError;
-                return Status::DataChecksumError;
-            }
-        };
 
-        // 1. Scrub all 4 Vdev Labels (L0-L3: vdev_phys NVList + active Uberblock slot)
-        const uint64_t totalBytes = rootVdev_->getTotalCapacity();
-        if (totalBytes >= VDEV_LABEL_COUNT * VDEV_LABEL_SIZE) {
-            const uint64_t activeSlot = currentTxg_ % UBERBLOCK_RING_SLOTS;
-            for (uint32_t lbl = 0; lbl < VDEV_LABEL_COUNT; ++lbl) {
-                const uint64_t lblOff = VdevLabelOffset(totalBytes, lbl);
-                scrubZioEckBlock(lblOff + VDEV_PHYS_OFFSET, static_cast<size_t>(VDEV_PHYS_SIZE));
-                scrubZioEckBlock(lblOff + VDEV_UBERBLOCK_OFFSET + (activeSlot * UBERBLOCK_SIZE), UBERBLOCK_SIZE);
+                // 1b. Full 128-slot Uberblock Ring across all (leg, L0..L3)
+                const size_t activeSlot = static_cast<size_t>(currentTxg_ % UBERBLOCK_RING_SLOTS);
+                struct RingCopy {
+                    IVdev* leg{nullptr};
+                    uint64_t ringBaseOff{0};
+                    std::vector<uint8_t> ringBuf;
+                };
+                std::vector<RingCopy> rings;
+                rings.reserve(legs.size() * VDEV_LABEL_COUNT);
+                for (uint32_t lbl = 0; lbl < VDEV_LABEL_COUNT; ++lbl) {
+                    for (IVdev* leg : legs) {
+                        const uint64_t legBytes = leg->getTotalCapacity();
+                        if (legBytes < VDEV_LABEL_COUNT * VDEV_LABEL_SIZE) continue;
+                        RingCopy rc;
+                        rc.leg = leg;
+                        rc.ringBaseOff = VdevLabelOffset(legBytes, lbl) + VDEV_UBERBLOCK_OFFSET;
+                        rc.ringBuf.resize(static_cast<size_t>(VDEV_UBERBLOCK_RING_BYTES));
+                        if (leg->read(rc.ringBaseOff, rc.ringBuf.size(), rc.ringBuf.data(), nullptr) == Status::Success) {
+                            rings.push_back(std::move(rc));
+                        }
+                    }
+                }
+
+                // Active uberblock slot (mandatory valid & matching currentTxg_)
+                std::vector<uint8_t> goodActiveUb;
+                std::vector<size_t> corruptActiveRings;
+                for (size_t rIdx = 0; rIdx < rings.size(); ++rIdx) {
+                    std::span<const uint8_t> ubSpan(rings[rIdx].ringBuf.data() + activeSlot * UBERBLOCK_SIZE, UBERBLOCK_SIZE);
+                    Uberblock ub{};
+                    std::memcpy(&ub, ubSpan.data(), sizeof(Uberblock));
+                    const bool ok = Fletcher4::VerifyZioEck(ubSpan) &&
+                                    (ub.magic == UBERBLOCK_MAGIC_LE || ub.magic == UBERBLOCK_MAGIC) &&
+                                    ub.version == SPA_VERSION &&
+                                    ub.txg == currentTxg_;
+                    if (ok) {
+                        if (goodActiveUb.empty()) goodActiveUb.assign(ubSpan.begin(), ubSpan.end());
+                    } else {
+                        corruptActiveRings.push_back(rIdx);
+                    }
+                }
+                if (!goodActiveUb.empty()) {
+                    blocksScrubbed += VDEV_LABEL_COUNT;
+                    for (size_t rIdx : corruptActiveRings) {
+                        const uint64_t off = rings[rIdx].ringBaseOff + static_cast<uint64_t>(activeSlot) * UBERBLOCK_SIZE;
+                        if (rings[rIdx].leg->write(off, goodActiveUb.size(), goodActiveUb.data()) == Status::Success) {
+                            ++errorsRepaired;
+                        } else {
+                            ++errorsDetected;
+                            overallStatus = Status::DeviceError;
+                        }
+                    }
+                } else {
+                    errorsDetected += VDEV_LABEL_COUNT;
+                    overallStatus = Status::DataChecksumError;
+                }
+
+                // Non-active historical / unused Uberblock Ring slots: heal any bit-rot from sibling copies
+                for (size_t slot = 0; slot < UBERBLOCK_RING_SLOTS; ++slot) {
+                    if (slot == activeSlot) continue;
+                    bool anyNonZero = false;
+                    bool anyAllZero = false;
+                    uint64_t bestTxg = 0;
+                    std::vector<uint8_t> bestSlotUb;
+
+                    for (const auto& rc : rings) {
+                        std::span<const uint8_t> ubSpan(rc.ringBuf.data() + slot * UBERBLOCK_SIZE, UBERBLOCK_SIZE);
+                        if (CompressionEngine::IsAllZero(ubSpan)) {
+                            anyAllZero = true;
+                            continue;
+                        }
+                        anyNonZero = true;
+                        Uberblock ub{};
+                        std::memcpy(&ub, ubSpan.data(), sizeof(Uberblock));
+                        if (Fletcher4::VerifyZioEck(ubSpan) &&
+                            (ub.magic == UBERBLOCK_MAGIC_LE || ub.magic == UBERBLOCK_MAGIC) &&
+                            ub.version == SPA_VERSION && ub.txg > 0 && ub.txg <= currentTxg_) {
+                            if (bestSlotUb.empty() || ub.txg > bestTxg) {
+                                bestTxg = ub.txg;
+                                bestSlotUb.assign(ubSpan.begin(), ubSpan.end());
+                            }
+                        }
+                    }
+
+                    if (!anyNonZero) continue; // Unused slot across all labels/legs
+
+                    std::vector<uint8_t> canonicalSlot;
+                    if (!bestSlotUb.empty()) {
+                        canonicalSlot = std::move(bestSlotUb);
+                    } else if (anyAllZero) {
+                        canonicalSlot.assign(UBERBLOCK_SIZE, 0);
+                    } else {
+                        continue;
+                    }
+
+                    for (const auto& rc : rings) {
+                        const uint8_t* ptr = rc.ringBuf.data() + slot * UBERBLOCK_SIZE;
+                        if (std::memcmp(ptr, canonicalSlot.data(), UBERBLOCK_SIZE) != 0) {
+                            const uint64_t off = rc.ringBaseOff + static_cast<uint64_t>(slot) * UBERBLOCK_SIZE;
+                            if (rc.leg->write(off, UBERBLOCK_SIZE, canonicalSlot.data()) == Status::Success) {
+                                ++errorsRepaired;
+                            } else {
+                                ++errorsDetected;
+                                overallStatus = Status::DeviceError;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -748,6 +896,7 @@ public:
             const uint64_t physBytes = static_cast<uint64_t>(asizeBlocks) * ZFS_BLOCK_SIZE;
             const uint64_t lsize = GetLogicalSize(bp);
             const uint64_t psize = GetPhysicalSize(bp);
+            const uint64_t cksumType = GetChecksumType(bp);
             if (physBytes == 0 || physBytes > SPA_MAXBLOCKSIZE || psize > physBytes || lsize > SPA_MAXBLOCKSIZE) {
                 ++errorsDetected;
                 overallStatus = Status::DataChecksumError;
@@ -760,13 +909,11 @@ public:
 
             if (!scrubbedOffsets.contains(off)) {
                 scrubbedOffsets.insert(off);
-                Status st = scrubExternalCsBlock(off, static_cast<size_t>(physBytes), expectedCs, &physBuf);
+                Status st = scrubExternalCsBlock(off, static_cast<size_t>(physBytes), expectedCs, cksumType, &physBuf);
                 if (st != Status::Success) return st;
             } else if (outLogical) {
-                // Already verified earlier in this scrub; read clean copy to continue tree traversal
-                physBuf.resize(static_cast<size_t>(physBytes));
-                Status st = rootVdev_->read(off, physBuf.size(), physBuf.data(), &expectedCs);
-                if (st != Status::Success) return st;
+                // Already verified & healed earlier in this scrub; read clean copy to continue tree traversal
+                return readBlockRaw(*rootVdev_, bp, *outLogical);
             }
 
             if (outLogical) {
@@ -919,7 +1066,7 @@ public:
         for (const auto& [off, tracked] : blockChecksums_) {
             if (tracked.size == 0 || scrubbedOffsets.contains(off)) continue;
             scrubbedOffsets.insert(off);
-            scrubExternalCsBlock(off, tracked.size, tracked.checksum, nullptr);
+            scrubExternalCsBlock(off, tracked.size, tracked.checksum, BP_CKSUM_FLETCHER4, nullptr);
         }
 
         if (errorsRepaired > 0) {
@@ -1176,7 +1323,8 @@ private:
                         std::span<const uint8_t> logicalData,
                         DmuObjectType objType, uint8_t level,
                         bool enableCompression, uint64_t birthTxg,
-                        BlockPointer& outBp) {
+                        BlockPointer& outBp,
+                        uint64_t cksumType = BP_CKSUM_FLETCHER4) {
         outBp = BlockPointer{};
         if (logicalData.empty()) return Status::Success;
 
@@ -1195,7 +1343,7 @@ private:
         std::vector<uint8_t> physBuf(static_cast<size_t>(physBytes), 0);
         std::memcpy(physBuf.data(), payload.data(), payload.size());
 
-        const Checksum256 cs = Fletcher4::Compute(physBuf);
+        const Checksum256 cs = ChecksumEngine::Compute(physBuf, cksumType);
         const uint64_t byteOffset = startBlock * ZFS_BLOCK_SIZE;
 
         Status st = rootVdev_->write(byteOffset, physBuf.size(), physBuf.data());
@@ -1203,7 +1351,7 @@ private:
 
         outBp.dva[0].set(0, static_cast<uint32_t>(asizeBlocks), byteOffset);
         SetCompressionType(outBp, compType);
-        SetChecksumType(outBp, BP_CKSUM_FLETCHER4);
+        SetChecksumType(outBp, cksumType);
         SetObjectType(outBp, objType);
         SetBlockLevel(outBp, level);
         SetLogicalSize(outBp, logicalData.size());
@@ -1219,7 +1367,8 @@ private:
                          bool enableCompression, uint64_t birthTxg,
                          BlockPointer& outBp,
                          std::map<uint64_t, uint64_t>& liveExtents,
-                         std::vector<std::pair<uint64_t, uint64_t>>& rollbackAllocs) {
+                         std::vector<std::pair<uint64_t, uint64_t>>& rollbackAllocs,
+                         uint64_t cksumType = BP_CKSUM_FLETCHER4) {
         outBp = BlockPointer{};
         if (logicalData.empty()) return Status::Success;
 
@@ -1242,7 +1391,7 @@ private:
         std::vector<uint8_t> physBuf(static_cast<size_t>(asizeBlocks * ZFS_BLOCK_SIZE), 0);
         std::memcpy(physBuf.data(), payload.data(), payload.size());
 
-        const Checksum256 cs = Fletcher4::Compute(physBuf);
+        const Checksum256 cs = ChecksumEngine::Compute(physBuf, cksumType);
         const uint64_t byteOffset = startBlock * ZFS_BLOCK_SIZE;
 
         Status st = rootVdev_->write(byteOffset, physBuf.size(), physBuf.data());
@@ -1250,7 +1399,7 @@ private:
 
         outBp.dva[0].set(0, static_cast<uint32_t>(asizeBlocks), byteOffset);
         SetCompressionType(outBp, compType);
-        SetChecksumType(outBp, BP_CKSUM_FLETCHER4);
+        SetChecksumType(outBp, cksumType);
         SetObjectType(outBp, objType);
         SetBlockLevel(outBp, level);
         SetLogicalSize(outBp, logicalData.size());
@@ -1283,7 +1432,44 @@ private:
 
         std::vector<uint8_t> physBuf(static_cast<size_t>(physBytes));
         Checksum256 expectedCs = bp.checksum;
-        Status st = vdev.read(bp.dva[0].offset, physBuf.size(), physBuf.data(), &expectedCs);
+        const uint64_t cksumType = GetChecksumType(bp);
+        Status st = Status::DataChecksumError;
+
+        if (cksumType == BP_CKSUM_SHA256) {
+            if (auto* mir = dynamic_cast<MirrorVdev*>(&vdev)) {
+                const auto& children = mir->getChildren();
+                std::vector<size_t> corruptLegs;
+                bool foundGood = false;
+                for (size_t i = 0; i < children.size(); ++i) {
+                    if (!children[i] || children[i]->getState() == VdevState::Faulted) continue;
+                    std::vector<uint8_t> legBuf(static_cast<size_t>(physBytes));
+                    Status legSt = children[i]->read(bp.dva[0].offset, legBuf.size(), legBuf.data(), nullptr);
+                    if (legSt == Status::Success && Sha256::Verify(legBuf, expectedCs)) {
+                        physBuf = std::move(legBuf);
+                        foundGood = true;
+                        st = Status::Success;
+                        break;
+                    }
+                    if (legSt == Status::Success) {
+                        corruptLegs.push_back(i);
+                    }
+                }
+                if (foundGood) {
+                    for (size_t badIdx : corruptLegs) {
+                        (void)children[badIdx]->write(bp.dva[0].offset, physBuf.size(), physBuf.data());
+                    }
+                }
+            } else {
+                st = vdev.read(bp.dva[0].offset, physBuf.size(), physBuf.data(), nullptr);
+                if (st == Status::Success && !Sha256::Verify(physBuf, expectedCs)) {
+                    st = Status::DataChecksumError;
+                }
+            }
+        } else if (cksumType == BP_CKSUM_FLETCHER4) {
+            st = vdev.read(bp.dva[0].offset, physBuf.size(), physBuf.data(), &expectedCs);
+        } else {
+            return Status::InvalidParameter;
+        }
         if (st != Status::Success) return st;
 
         outData.resize(static_cast<size_t>(lsize));
@@ -1301,7 +1487,8 @@ private:
                           uint64_t birthTxg,
                           DnodePhys& dnode,
                           std::map<uint64_t, uint64_t>& liveExtents,
-                          std::vector<std::pair<uint64_t, uint64_t>>& rollbackAllocs) {
+                          std::vector<std::pair<uint64_t, uint64_t>>& rollbackAllocs,
+                          uint64_t cksumType = BP_CKSUM_FLETCHER4) {
         for (size_t i = 0; i < DN_NBLKPTR; ++i) dnode.blkptr[i] = BlockPointer{};
         dnode.logicalSize = fileData.size();
         dnode.dataBlkSize = (recordSize >= ZFS_BLOCK_SIZE && recordSize <= SPA_MAXBLOCKSIZE) ? recordSize : ZFS_DEFAULT_RECORDSIZE;
@@ -1310,7 +1497,7 @@ private:
         dnode.nLevels = 1;
         dnode.nBlkPtr = DN_NBLKPTR;
         dnode.indBlkShift = 12; // 4096-byte indirect blocks (32 BlockPointers each)
-        dnode.checksumType = static_cast<uint8_t>(BP_CKSUM_FLETCHER4);
+        dnode.checksumType = static_cast<uint8_t>(cksumType);
         dnode.compressType = compressEnabled ? static_cast<uint8_t>(BP_COMP_LZ4) : static_cast<uint8_t>(BP_COMP_OFF);
 
         if (fileData.empty()) return Status::Success;
@@ -1328,7 +1515,7 @@ private:
             const size_t len = std::min(recSz, fileData.size() - off);
             std::span<const uint8_t> slice(fileData.data() + off, len);
             Status st = writeNewBlock(slice, DmuObjectType::PlainFile, 0, compressEnabled, birthTxg,
-                                      l0Bps[b], liveExtents, rollbackAllocs);
+                                      l0Bps[b], liveExtents, rollbackAllocs, cksumType);
             if (st != Status::Success) return st;
             totalPhysBytes += static_cast<uint64_t>(l0Bps[b].dva[0].getAsize()) * ZFS_BLOCK_SIZE;
         }
@@ -1350,7 +1537,7 @@ private:
                 }
                 BlockPointer l1Bp{};
                 Status st = writeNewBlock(l1Buf, DmuObjectType::IndirectBlock, 1, false, birthTxg,
-                                          l1Bp, liveExtents, rollbackAllocs);
+                                          l1Bp, liveExtents, rollbackAllocs, cksumType);
                 if (st != Status::Success) return st;
                 l1Bp.fillCount = cnt;
                 dnode.blkptr[g] = l1Bp;
@@ -1368,7 +1555,7 @@ private:
                     std::memcpy(l1Buf.data() + j * sizeof(BlockPointer), &l0Bps[start + j], sizeof(BlockPointer));
                 }
                 Status st = writeNewBlock(l1Buf, DmuObjectType::IndirectBlock, 1, false, birthTxg,
-                                          l1Bps[g], liveExtents, rollbackAllocs);
+                                          l1Bps[g], liveExtents, rollbackAllocs, cksumType);
                 if (st != Status::Success) return st;
                 l1Bps[g].fillCount = cnt;
                 totalPhysBytes += static_cast<uint64_t>(l1Bps[g].dva[0].getAsize()) * ZFS_BLOCK_SIZE;
@@ -1384,7 +1571,7 @@ private:
                 }
                 BlockPointer l2Bp{};
                 Status st = writeNewBlock(l2Buf, DmuObjectType::IndirectBlock, 2, false, birthTxg,
-                                          l2Bp, liveExtents, rollbackAllocs);
+                                          l2Bp, liveExtents, rollbackAllocs, cksumType);
                 if (st != Status::Success) return st;
                 l2Bp.fillCount = cnt;
                 dnode.blkptr[g] = l2Bp;
@@ -1476,6 +1663,10 @@ private:
                 outData.clear();
                 return st;
             }
+            if (chunk.size() > dnode.logicalSize - outData.size()) {
+                outData.clear();
+                return Status::DataChecksumError;
+            }
             outData.insert(outData.end(), chunk.begin(), chunk.end());
         }
 
@@ -1507,7 +1698,8 @@ private:
                                  uint64_t txg,
                                  BlockPointer& outObjsetBp,
                                  std::map<uint64_t, uint64_t>& liveExtents,
-                                 std::vector<std::pair<uint64_t, uint64_t>>& rollbackAllocs) {
+                                 std::vector<std::pair<uint64_t, uint64_t>>& rollbackAllocs,
+                                 uint64_t cksumType = BP_CKSUM_FLETCHER4) {
         std::vector<DnodePhys> dnodes;
         dnodes.reserve(fileMap.size());
 
@@ -1531,7 +1723,7 @@ private:
                 dn.modTxg = file.modificationTxg;
 
                 if (!file.isDirectory) {
-                    Status st = writeDnodeData(file.data, recordSize, compressEnabled, txg, dn, liveExtents, rollbackAllocs);
+                    Status st = writeDnodeData(file.data, recordSize, compressEnabled, txg, dn, liveExtents, rollbackAllocs, cksumType);
                     if (st != Status::Success) return st;
                 }
                 file.dnode = dn;
@@ -1565,14 +1757,14 @@ private:
             std::span<const uint8_t> dnSpan(reinterpret_cast<const uint8_t*>(dnodes.data()),
                                             dnodes.size() * sizeof(DnodePhys));
             Status st = writeNewBlock(dnSpan, DmuObjectType::DnodeArray, 0, true, txg,
-                                      dnodeArrayBp, liveExtents, rollbackAllocs);
+                                      dnodeArrayBp, liveExtents, rollbackAllocs, cksumType);
             if (st != Status::Success) return st;
         }
 
         BlockPointer zapDirBp{};
         {
             Status st = writeNewBlock(zapBuf, DmuObjectType::ZapDir, 0, true, txg,
-                                      zapDirBp, liveExtents, rollbackAllocs);
+                                      zapDirBp, liveExtents, rollbackAllocs, cksumType);
             if (st != Status::Success) return st;
         }
 
@@ -1585,7 +1777,7 @@ private:
 
         std::span<const uint8_t> objSpan(reinterpret_cast<const uint8_t*>(&obj), sizeof(obj));
         return writeNewBlock(objSpan, DmuObjectType::Objset, 0, false, txg,
-                             outObjsetBp, liveExtents, rollbackAllocs);
+                             outObjsetBp, liveExtents, rollbackAllocs, cksumType);
     }
 
     Status recordObjsetLiveExtents(const BlockPointer& objsetBp, std::map<uint64_t, uint64_t>& liveExtents) const {
@@ -1696,7 +1888,8 @@ private:
                         }
                     } else {
                         Status st = commitFileMapToObjset(snapFiles, ds->getRecordSize(), ds->isCompressionEnabled(),
-                                                          nextTxg, snapObjBp, newLiveExtents, rollbackAllocs);
+                                                          nextTxg, snapObjBp, newLiveExtents, rollbackAllocs,
+                                                          ds->getChecksumType());
                         if (st != Status::Success) {
                             rollbackOnFailure();
                             return st;
@@ -1735,7 +1928,8 @@ private:
                 }
             } else {
                 Status st = commitFileMapToObjset(ds->getFilesMutable(), ds->getRecordSize(), ds->isCompressionEnabled(),
-                                                  nextTxg, activeObjBp, newLiveExtents, rollbackAllocs);
+                                                  nextTxg, activeObjBp, newLiveExtents, rollbackAllocs,
+                                                  ds->getChecksumType());
                 if (st != Status::Success) {
                     rollbackOnFailure();
                     return st;
@@ -1751,7 +1945,8 @@ private:
             ent.snapshotCount = snaps.size();
             ent.nameLen = static_cast<uint32_t>(dsName.size());
             ent.mountPointLen = static_cast<uint32_t>(mp.size());
-            ent.compressionEnabled = ds->isCompressionEnabled() ? 1u : 0u;
+            ent.compressionEnabled = (ds->isCompressionEnabled() ? 1u : 0u) |
+                                     (static_cast<uint32_t>(ds->getChecksumType() & 0xFFu) << 8);
             ent.recordSize = ds->getRecordSize();
             ent.activeObjsetBp = activeObjBp;
             ent.snapshotDirBp = snapDirBp;
@@ -1940,6 +2135,10 @@ private:
         if (smh.readyToFreeCount > MAX_ONDISK_EXTENTS || smh.pendingFreeCount > MAX_ONDISK_EXTENTS) {
             return Status::DataChecksumError;
         }
+        const uint64_t maxDeviceBlocks = rootVdev_ ? (rootVdev_->getTotalCapacity() / ZFS_BLOCK_SIZE) : 0;
+        if (mos.dataStartBlock >= mos.dataEndBlock || mos.dataEndBlock > maxDeviceBlocks) {
+            return Status::DataChecksumError;
+        }
 
         metaslabGroup_ = std::make_shared<MetaslabGroup>(mos.dataStartBlock, mos.dataEndBlock, smh.metaslabCount, true);
         const auto& metaslabs = metaslabGroup_->getMetaslabs();
@@ -2098,7 +2297,9 @@ private:
             ds->setDatasetId(ent.datasetId);
             ds->setCreationTxg(ent.creationTxg);
             ds->setMountPoint(mp);
-            ds->setCompressionEnabled(ent.compressionEnabled != 0);
+            ds->setCompressionEnabled((ent.compressionEnabled & 1u) != 0);
+            const uint64_t storedCksum = static_cast<uint64_t>((ent.compressionEnabled >> 8) & 0xFFu);
+            ds->setChecksumType((storedCksum == BP_CKSUM_SHA256) ? BP_CKSUM_SHA256 : BP_CKSUM_FLETCHER4);
             ds->setRecordSize(ent.recordSize);
             attachDatasetCallbacks(*ds);
 

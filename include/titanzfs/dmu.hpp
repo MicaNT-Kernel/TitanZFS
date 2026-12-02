@@ -111,6 +111,18 @@ public:
         }
     }
 
+    [[nodiscard]] uint64_t getChecksumType() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        return checksumType_;
+    }
+    void setChecksumType(uint64_t cksumType) noexcept {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (cksumType == BP_CKSUM_FLETCHER4 || cksumType == BP_CKSUM_SHA256) {
+            checksumType_ = cksumType;
+            dirty_ = true;
+        }
+    }
+
     [[nodiscard]] bool isDirty() const noexcept {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         return dirty_;
@@ -494,12 +506,23 @@ public:
         outStream.resize(sizeof(ZfsStreamHeader));
 
         for (const auto& [path, f] : snapFiles) {
+            std::vector<uint8_t> loadedData;
+            std::span<const uint8_t> rawSpan;
+            if (!f.isDirectory) {
+                if (!f.data.empty()) {
+                    rawSpan = std::span<const uint8_t>(f.data.data(), f.data.size());
+                } else if (f.onDiskCommitted && !f.dirty && f.dnode.logicalSize > 0 && dnodeReader_) {
+                    Status rdSt = dnodeReader_(f.dnode, loadedData);
+                    if (rdSt != Status::Success) return rdSt;
+                    rawSpan = std::span<const uint8_t>(loadedData.data(), loadedData.size());
+                }
+            }
+
             std::vector<uint8_t> payload;
             uint64_t compType = BP_COMP_OFF;
 
-            if (!f.isDirectory && !f.data.empty()) {
-                std::span<const uint8_t> dataSpan(f.data.data(), f.data.size());
-                CompressionEngine::CompressBlock(dataSpan, payload, compType);
+            if (!f.isDirectory && !rawSpan.empty()) {
+                CompressionEngine::CompressBlock(rawSpan, payload, compType);
             }
 
             Checksum256 payloadCs{};
@@ -510,7 +533,7 @@ public:
             ZfsStreamFileRecord rec{
                 .pathLength = static_cast<uint32_t>(path.size()),
                 .isDirectory = f.isDirectory ? 1u : 0u,
-                .uncompressedSize = f.data.size(),
+                .uncompressedSize = rawSpan.size(),
                 .payloadSize = payload.size(),
                 .compType = compType,
                 .payloadChecksum = payloadCs
@@ -560,6 +583,7 @@ public:
         }
 
         std::map<std::string, ZfsFile> parsedFiles;
+        uint64_t cumulativeUncompressedBytes = 0;
         size_t cursor = sizeof(ZfsStreamHeader);
         for (uint64_t i = 0; i < hdr.fileCount; ++i) {
             if (inStream.size() - cursor < sizeof(ZfsStreamFileRecord)) {
@@ -570,8 +594,8 @@ public:
             std::memcpy(&rec, inStream.data() + cursor, sizeof(rec));
             cursor += sizeof(rec);
 
-            if (rec.pathLength > inStream.size() - cursor) {
-                return Status::BufferTooSmall;
+            if (rec.pathLength == 0 || rec.pathLength > 4096 || rec.pathLength > inStream.size() - cursor) {
+                return Status::InvalidParameter;
             }
             const size_t remainingAfterPath = (inStream.size() - cursor) - rec.pathLength;
             if (rec.payloadSize > remainingAfterPath) {
@@ -580,7 +604,14 @@ public:
             if (rec.uncompressedSize > MAX_ZFS_STREAM_FILE_SIZE) {
                 return Status::InvalidParameter;
             }
-            if (rec.payloadSize == 0 && rec.uncompressedSize > 0) {
+            if (rec.uncompressedSize > MAX_ZFS_STREAM_FILE_SIZE - cumulativeUncompressedBytes) {
+                return Status::InvalidParameter;
+            }
+            if ((rec.payloadSize == 0 && rec.uncompressedSize > 0) ||
+                (rec.payloadSize > 0 && rec.uncompressedSize == 0)) {
+                return Status::InvalidParameter;
+            }
+            if (rec.isDirectory != 0 && (rec.payloadSize > 0 || rec.uncompressedSize > 0)) {
                 return Status::InvalidParameter;
             }
 
@@ -600,6 +631,7 @@ public:
                 if (decompSt != Status::Success) return decompSt;
 
                 cursor += static_cast<size_t>(rec.payloadSize);
+                cumulativeUncompressedBytes += rec.uncompressedSize;
             }
 
             parsedFiles[path] = ZfsFile{
@@ -645,6 +677,7 @@ private:
     uint64_t creationTxg_{1};
     bool compressionEnabled_{true};
     uint32_t recordSize_{ZFS_DEFAULT_RECORDSIZE};
+    uint64_t checksumType_{BP_CKSUM_FLETCHER4};
     bool dirty_{true};
     BlockPointer activeObjsetBp_{};
     std::map<std::string, ZfsFile> files_;
